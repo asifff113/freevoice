@@ -1,0 +1,62 @@
+# Tech terms checked for exact spelling (case-insensitive) wherever they appear in a reference text.
+# One per line. Add your own words here; they also become the seed of the app's dictionary.
+.env
+Anthropic
+API
+async
+await
+bash
+cargo
+ChatGPT
+Claude
+CSS
+CSV
+CUDA
+Docker
+DeepSeek
+ElevenLabs
+ESLint
+Gemini
+GitHub
+GitHub Actions
+Hugging Face
+JavaScript
+JSON
+Kubernetes
+localhost
+markdown
+Next.js
+Node
+npm
+NVIDIA
+OAuth
+ONNX
+OpenAI
+Opus
+Parakeet
+pnpm
+Postgres
+PostgreSQL
+PowerShell
+Puku
+Python
+React
+Redis
+regex
+Rust
+Scribe
+sherpa-onnx
+Silero
+Sonnet
+SQLite
+Tailwind
+Tauri
+TypeScript
+URL
+VAD
+Vercel
+Vite
+VS Code
+WebView2
+Whisper
+YAML

@@ -1,0 +1,29 @@
+[project]
+name = "freevoice-bench"
+version = "0.1.0"
+description = "FreeVoice eval lab: record your own test set and score speech-to-text engines on it"
+requires-python = ">=3.12"
+dependencies = [
+    "faster-whisper>=1.2.1",
+    "jiwer>=4.0.0",
+    "numpy>=2.0",
+    "requests>=2.34.2",
+    "rich>=13.7",
+    "sherpa-onnx>=2.0.4",
+    "sounddevice>=0.5",
+    "soundfile>=0.12",
+    "soxr>=0.5",
+    "whisper-normalizer>=1.0.1",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+# Optional: NVIDIA libraries so Whisper (CTranslate2) can use the GPU. ~1.5 GB. `uv sync --group gpu`
+gpu = ["nvidia-cublas-cu12", "nvidia-cudnn-cu12>=9,<10"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

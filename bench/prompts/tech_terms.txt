@@ -1,0 +1,33 @@
+# Sentences full of words speech engines often get wrong. One per line. Lines starting with # are ignored.
+# Each line is the REFERENCE: exactly how the text should come out when typed.
+# Once you start recording, only ADD new lines at the end (ids are line positions).
+I asked Claude Opus to review the architecture and Sonnet to write the tests.
+Install the dependencies with pnpm and then start the dev server.
+Deploy the Next.js app to Vercel and check the build logs.
+Push the branch to GitHub and open a pull request.
+Run this command in PowerShell as an administrator.
+The API returns JSON, but the date field is a string, not a number.
+Use OAuth to let users sign in with their Google account.
+We run the database on PostgreSQL inside a Kubernetes cluster.
+Convert the JavaScript files to TypeScript and fix the type errors.
+Build the user interface in React with Vite.
+The Tauri app uses Rust for the backend and WebView2 for the window.
+Export the model to ONNX so it runs without Python.
+Download the Parakeet model from Hugging Face.
+Compare Whisper with ElevenLabs Scribe on the same recordings.
+Gemini and DeepSeek wrote different answers, so ask ChatGPT for a third opinion.
+The server is running on localhost port 3000.
+Make the function async and await the result.
+Write a regex that finds every URL in the text.
+Store the token in Redis and set it to expire after one hour.
+Add a GitHub Actions workflow that runs the tests on every push.
+The Docker container cannot reach the Postgres database.
+Use Tailwind for styling instead of plain CSS.
+Puku has Opus, DeepSeek and other models, so pick the cheapest one that passes the tests.
+Run cargo build in release mode and check the size of the binary.
+Load the settings from a YAML file instead of hard coding them.
+The Anthropic API and the OpenAI API use different message formats.
+Use sherpa-onnx with the Silero VAD to cut the audio at pauses.
+Open VS Code, install the ESLint extension and fix the warnings.
+Set up the CI pipeline with npm, Node and Python in the same job.
+Check the CUDA version and make sure the NVIDIA driver supports it.

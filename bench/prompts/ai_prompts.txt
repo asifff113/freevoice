@@ -1,0 +1,63 @@
+# Prompts in the style you talk to AI tools. One per line. Lines starting with # are ignored.
+# Each line is the REFERENCE: exactly how the text should come out when typed.
+# Once you start recording, only ADD new lines at the end (ids are line positions).
+Fix the failing test in the login page.
+Explain this error message to me in simple words.
+Can you make this function faster?
+Write a short summary of this article in five bullet points.
+Refactor the auth middleware so it uses the new session token and add unit tests for the expiry case.
+I want to build a desktop app that converts my voice to text. Plan the architecture first, list the main components, and tell me which parts are hardest to get right before we write any code.
+Add a dark mode toggle to the settings page and remember the choice in local storage.
+Why is this query so slow when the table has more than a million rows?
+Rename the variable user data to user profile everywhere in this file.
+Create a new React component called price card that shows the plan name, the monthly price and a buy button.
+Look at the logs and tell me why the server keeps restarting every few minutes.
+Run npm run dev and tell me what breaks.
+Move the API keys into the .env file and make sure that file is ignored by git.
+Compare these two approaches and tell me which one is easier to maintain in the long run.
+Do not change the database schema. Only update the frontend code.
+Write a commit message for these changes.
+Give me three different names for this project and explain each one.
+Research the best open source speech to text models and compare their accuracy, speed and license in a table.
+Add error handling to the upload function. If the file is too large, show a friendly message instead of crashing.
+Please keep the answer short.
+Read the whole file before you edit anything.
+What is the difference between a process and a thread?
+Write a Python script that reads a CSV file, removes duplicate rows and saves the result to a new file.
+The button is not aligned with the text on mobile. Center it and add some padding on the left and right.
+Stop. That is not what I asked for. Go back to the previous version and only change the color of the header.
+Summarize the main points of this meeting and list the action items with the person responsible for each one.
+Check if there are any security problems in this code, especially around user input and file uploads.
+Add a loading spinner while the data is being fetched.
+Translate this paragraph into simple English.
+Make the tests pass without changing the tests themselves.
+I am getting a null pointer exception on line 42. What could cause that?
+Write the docs for this function, including the parameters, the return value and one example.
+Can you suggest a better folder structure for this project?
+Use a hash map instead of a list here, because we look up items by ID all the time.
+Draft a polite email to the client explaining that the release will be one week late because of a bug we found in testing.
+Convert this JavaScript code to TypeScript and add proper types for every function.
+Search the web for the latest version of this library and tell me if there are any breaking changes.
+Delete the unused imports and format the file.
+Think step by step and show your reasoning before you give the final answer.
+Create a plan with milestones for the next two weeks. Each milestone should have a clear goal and a way to check that it is done.
+Why does this work on my machine but fail in production?
+Add a retry with exponential backoff to the network request, with a maximum of five attempts.
+Explain how this code works line by line, as if I am a beginner.
+Generate ten test cases for this function, including edge cases like empty input and very large numbers.
+Remove the console logs before we ship.
+Make the hotkey configurable from the settings window.
+What are the pros and cons of using SQLite for this app?
+The audio sounds choppy when I record for more than a minute. Find out why and fix it without making the app heavier.
+Write a regular expression that matches an email address.
+Undo the last change.
+Review this pull request and point out anything that could break existing users.
+Ask me questions if anything is unclear before you start.
+Split this big file into smaller modules, one for audio, one for the user interface and one for settings.
+Add a keyboard shortcut so I can start and stop recording without touching the mouse.
+Show me the output as a markdown table with columns for name, price and rating.
+I'm working on a voice to text app for Windows. Right now it records audio when I hold a key, sends it to the speech model and pastes the result into the active window. The problem is that the first word is sometimes missing and long recordings take too long to process. Suggest changes to fix both problems and explain the trade-offs.
+Optimize the images on the home page so the site loads faster on slow connections.
+Give me only the code, no explanation.
+Write a bash script that backs up the projects folder every night at 2 AM.
+Before you write any code, read the architecture document and the ticket. Then tell me in a few sentences what you plan to change, which files you will touch, and how you will test it. Wait for my approval before you start.

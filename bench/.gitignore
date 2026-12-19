@@ -1,0 +1,12 @@
+# Your voice recordings stay on your PC
+recordings/
+
+# Results contain transcripts of your speech; downloaded models are large
+results/
+models/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/

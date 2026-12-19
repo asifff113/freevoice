@@ -1,0 +1,23 @@
+# Everyday sentences with numbers, dates and names. One per line. Lines starting with # are ignored.
+# Each line is the REFERENCE: exactly how the text should come out when typed.
+# Once you start recording, only ADD new lines at the end (ids are line positions).
+Hi Sarah, can we move our meeting to Thursday at 3 PM?
+I will be about 15 minutes late, sorry.
+Please send me the invoice by Friday, the 12th of January.
+My flight lands at 7:45 in the evening, so I can meet you after 9.
+Buy milk, eggs, bread and two kilos of rice.
+Thank you so much for your help yesterday. I really appreciate it.
+The total comes to $249.99 including tax.
+Call the doctor on Monday morning and book an appointment for next week.
+Happy birthday, Ahmed! I hope you have a wonderful day.
+Let's meet at the coffee shop near the station at half past ten.
+Reminder: pay the electricity bill before the 5th.
+I finished reading the book. The ending was a real surprise.
+Could you share the slides from today's presentation?
+Our team grew from 4 people to 12 people this year.
+The package will arrive between 2 and 4 in the afternoon.
+Please call me back when you get this message. My number is 555-0134.
+I'm working from home tomorrow because of the rain.
+Dear Mr. Khan, thank you for your quick reply. I have attached the signed contract.
+We need to book a table for six people on Saturday, December 27th.
+Good morning everyone. Today we will talk about the plan for 2027.

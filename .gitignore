@@ -1,0 +1,17 @@
+# Rust / Tauri
+target/
+app/src-tauri/gen/
+
+# Node
+node_modules/
+dist/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# Secrets
+.env
+.env.*
