@@ -12,7 +12,7 @@ A small installer anyone can run, that starts with Windows and can update itself
   shipped), `strip = true`, `panic = "abort"`.
 - Start with Windows: `tauri-plugin-autostart`, starts minimized to tray.
 - Updates: `tauri-plugin-updater` with a signing key, update feed from GitHub Releases. Ask before updating.
-- GitHub Actions workflow: build on `windows-latest`, run tests, upload installer, fail if installer > 20 MB.
+- GitHub Actions workflow (`.github/workflows/release.yml`): build on `windows-latest` on every `v*` tag push (and run fmt/clippy/test/lint CI on pushes to `main`), fail if installer > 20 MB, compute SHA-256 checksums, and automatically publish/update the GitHub Release (`Latest`) attaching both `FreeVoice_<ver>_x64-setup.exe` and `scripts/setup-models.ps1`.
 - Uninstall removes the app; asks whether to also delete models and history.
 
 ## Acceptance criteria

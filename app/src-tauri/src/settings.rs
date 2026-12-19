@@ -40,6 +40,8 @@ pub struct Settings {
     /// e.g. "Ctrl+Win", "F8", "Ctrl+Shift+Space" (parsed by T04)
     pub hotkey: String,
     pub hotkey_mode: HotkeyMode,
+    /// Automatically stop recording after this many seconds of continuous silence (0 = off).
+    pub auto_stop_silence_secs: u32,
     /// None = Windows default microphone
     pub mic_id: Option<String>,
     /// Keep the mic stream open so the first word is never cut (shows the "mic in use" icon).
@@ -66,6 +68,7 @@ impl Default for Settings {
         Self {
             hotkey: "Win+Space".into(),
             hotkey_mode: HotkeyMode::Hold,
+            auto_stop_silence_secs: 120,
             mic_id: None,
             keep_mic_warm: true,
             model_id: DEFAULT_MODEL_ID.into(),
@@ -89,6 +92,8 @@ pub enum SettingsError {
     EmptyHotkey,
     #[error("hotkey '{0}': {1}")]
     BadHotkey(String, String),
+    #[error("auto_stop_silence_secs must be at most 3600, got {0}")]
+    SilenceTimeout(u32),
     #[error("threads must be between 1 and 32, got {0}")]
     Threads(u32),
     #[error("unload_after_minutes must be at most 1440, got {0}")]
@@ -109,6 +114,9 @@ impl Settings {
         }
         if let Err(e) = crate::hotkey::spec::HotkeySpec::parse(&self.hotkey) {
             return Err(SettingsError::BadHotkey(self.hotkey.clone(), e.to_string()));
+        }
+        if self.auto_stop_silence_secs > 3600 {
+            return Err(SettingsError::SilenceTimeout(self.auto_stop_silence_secs));
         }
         if !(1..=32).contains(&self.threads) {
             return Err(SettingsError::Threads(self.threads));
@@ -355,5 +363,30 @@ mod tests {
         assert_eq!(json["hotkey_mode"], "hold");
         assert_eq!(json["insert_mode"], "paste");
         assert_eq!(json["llm"]["provider"], "off");
+    }
+
+    #[test]
+    fn auto_stop_silence_secs_defaults_validates_and_round_trips() {
+        assert_eq!(Settings::default().auto_stop_silence_secs, 120);
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(FILE_NAME), r#"{"hotkey":"F9"}"#).unwrap();
+        assert_eq!(Settings::load(dir.path()).auto_stop_silence_secs, 120);
+
+        for secs in [180, 0] {
+            let s = Settings {
+                auto_stop_silence_secs: secs,
+                ..Settings::default()
+            };
+            s.save(dir.path()).unwrap();
+            assert_eq!(Settings::load(dir.path()).auto_stop_silence_secs, secs);
+        }
+
+        let bad = Settings {
+            auto_stop_silence_secs: 3601,
+            ..Settings::default()
+        };
+        assert_eq!(bad.validate(), Err(SettingsError::SilenceTimeout(3601)));
+        assert!(bad.save(dir.path()).is_err());
     }
 }

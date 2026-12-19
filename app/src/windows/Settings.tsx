@@ -106,6 +106,24 @@ export function Settings() {
             <option value="toggle">Tap to start, tap to stop</option>
           </select>
         </label>
+        <label className="field">
+          Auto-stop after silence
+          <select
+            value={settings.auto_stop_silence_secs}
+            onChange={(e) => set("auto_stop_silence_secs", Number(e.target.value))}
+          >
+            {![0, 60, 120, 180, 300].includes(settings.auto_stop_silence_secs) && (
+              <option value={settings.auto_stop_silence_secs}>
+                Custom ({settings.auto_stop_silence_secs} s)
+              </option>
+            )}
+            <option value={60}>1 minute</option>
+            <option value={120}>2 minutes (default)</option>
+            <option value={180}>3 minutes</option>
+            <option value={300}>5 minutes</option>
+            <option value={0}>Off (10 min max limit)</option>
+          </select>
+        </label>
       </section>
 
       <section>

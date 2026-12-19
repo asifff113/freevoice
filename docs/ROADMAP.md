@@ -1,51 +1,47 @@
-# Roadmap
+# Roadmap (v2 Architecture)
 
-## Milestones
+## Current State & Next Priorities
 
-| Milestone | Tickets | You get |
-|---|---|---|
-| **M0 Setup** | T00 | Rust + Tauri build tools installed |
-| **M1 Measure** (can run in parallel with M2) | T01, T02 | Your own test set, and a scoreboard: Windows vs ElevenLabs vs Parakeet vs Whisper on *your* voice |
-| **M2 MVP** | T03 → T04, T05, T06, T07 (parallel) → T08 | Hold hotkey, talk, release, text appears in any app. Usable daily from here |
-| **M3 Accuracy + speed** | T09, T10 | Segment-while-talking (fast on long prompts), dictionary, spoken commands, cleaner text |
-| **M4 Polish** | T11, T12, T15 | Overlay, Settings, History with "learn this fix", installer, start with Windows |
-| **M5 Smart extras** | T13, T14 | Optional AI cleanup, GPU "Quality mode" with a bigger model if the benchmark says it's worth it |
+`v0.1.0` shipped the working Tauri tray shell, `Win+Space` low-level hook, lock-free mic capture, Silero VAD,
+Parakeet TDT 0.6B v2 with dynamic Beam-2 hotwords, live typing, waveform pill, autostart, and `T16` silence
+auto-stop. The next milestones close the accuracy, post-processing, and zero-data-loss gaps so FreeVoice
+decisively outperforms both Windows Voice Typing and paid dictation tools.
+
+| Priority | Ticket | You Get | Assigned Builder Model |
+|---|---|---|---|
+| **P1** | `T10` (`docs/tasks/T10-postprocess.md`) | Built-in Vibe-Coding Pack (~120 AI/dev hotwords), Accent-Tolerant Phonetic Matcher (`"deep sick flush" → "DeepSeek Flash"`), `require_nearby` context rules (`"Pokemon" → "Puku"`), spoken commands, filler/stutter removal, `"Four point eight" → "4.8"`, mid-sentence false-capital fix | **DeepSeek Flash** (Puku AI) or **Gemini Helium** |
+| **P2** | `T09-v2` (`docs/tasks/T09-v2-delivery-modes.md`) | Selectable **Precision Paste-on-Stop** (~2× lower WER, `< 300 ms` on stop) + **Live Stream** in Settings, `POST_ROLL` `80 → 250 ms` (no clipped last word), fix 2 pre-existing `Live` punctuation/breath bugs | **Opus 4.8** (Puku AI) |
+| **P3** | `T12` (`docs/tasks/T12-history-learning.md`) | SQLite History (`rusqlite` bundled), Zero-Lost-Dictation pre-insert save + foreground `.exe` capture, `repaste`, and smart word-diff `learn_fix` (backend + `History.tsx` UI) | **DeepSeek Flash** (Rust) + **Puku Model** (UI) |
+| **P4** | `T11` (`docs/tasks/T11-overlay-settings-ui.md`) | Polished tabbed Settings UI: press-to-record hotkey picker, Mic dropdown & live test meter, Delivery Mode & Vibe Pack toggles, live pipeline preview box, clipping/quiet hints | **Puku Model** (Puku AI) or **Gemini Helium** |
+| **P5** | `T13` (`docs/tasks/T13-llm-cleanup.md`) | Optional **Vibe-Prompt Polish** (free local Ollama on RTX 4070 in ~200 ms, or DeepSeek / Groq / Claude API via Windows Credential Manager) with vocabulary injection | **DeepSeek Flash** + **Opus 4.8** |
+| **P6** | `T06` + `T14` (`docs/tasks/T06-engine-sherpa.md`, `T14-gpu-quality-mode.md`) | In-app SHA-256 model downloader with progress bar, real Whisper ONNX config support, Parakeet v3 benchmark, and RTX 4070 **DirectML GPU** toggle | **Opus 4.8** (Puku AI) |
+| **P7** | `T15` (`docs/tasks/T15-packaging.md`) | GitHub Actions CI (`≤ 20 MB` installer check) & signed updater | **Puku Model** |
 
 ```
-T00 ─┬─ T01 ─ T02 ───────────────────────────────┐ (bench results decide the default model)
-     └─ T03 ─┬─ T04 ─┐                            │
-             ├─ T05 ─┤                            ▼
-             ├─ T06 ─┼─ T08 (MVP) ─┬─ T09 ─┬─ T11 ─ T12 ─ T15
-             └─ T07 ─┘             └─ T10 ─┘        T13, T14 any time after T10
+T16 (Done) ──► T10 (Postprocess + Vibe Pack + Phonetic) ──► T09-v2 (Paste-on-Stop + Live Fixes)
+                                                        ├──► T12 (SQLite History + Learn Fix)
+                                                        └──► T11 (Full Settings UI) ──► T13 / T06+T14 / T15
 ```
 
-## Who builds what (suggested)
+## Multi-Model Team Structure
 
-The hard, low-level parts go to the strongest coding model. The UI and scripts go to faster, cheaper ones.
-Opus 5.5 (this session) is the architect and reviewer.
-
-| Role | Tickets | Suggested model |
+| Role | Model | What Goes Here |
 |---|---|---|
-| Architect, reviewer, merger | all reviews, any ticket that's stuck | Claude Opus 5.5 |
-| Rust core (threads, Windows APIs, audio, ONNX) | T04, T05, T06, T07, T08, T09, T14 | Claude Opus 4.8 or Sonnet (via Puku or Claude Code) |
-| Pure logic with tests | T10, T13 | DeepSeek or Sonnet |
-| UI (React/TS) | T03 (frontend part), T11, T12 | Gemini |
-| Python eval lab | T01, T02 | Gemini or DeepSeek |
-| Packaging | T15 | Sonnet |
+| **CEO, Chief Architect & Code Reviewer** | **Antigravity (Gemini Carbon High)** | System architecture, contract updates, exact ticket specs, diff & test audits, benchmark verification |
+| **Heavy Systems & Streaming Rust** | **Opus 4.8** (in Puku AI) | `dictation.rs` streaming/segment state machines, Win32 hooks/clipboard, `sherpa.rs` ONNX/Whisper/DirectML GPU, streamed downloader |
+| **Pure Algorithmic Rust, SQLite & Python** | **DeepSeek Flash** (in Puku AI) or **Gemini Helium** | `postprocess/*` (`phonetic.rs`, `format.rs`, `commands.rs`, `defaults.rs`), `history.rs` SQLite + word-diff, `llm.rs` HTTP client, `bench/` scripts |
+| **React/TS Frontend & CI Packaging** | **Puku Model** (in Puku AI) or **Gemini Helium** | `Settings.tsx`, `History.tsx`, `Overlay.tsx`, `styles.css`, GitHub Actions CI |
 
-## How to run each ticket with any AI
+## How to Run Each Ticket in Puku AI (or Delegate to Helium)
 
-1. Open a fresh chat or agent session in this folder.
-2. Give it this prompt (replace the ticket number):
-   > Read AGENTS.md, docs/ARCHITECTURE.md and docs/tasks/T05.md. Implement T05 exactly. Run the checks in
-   > AGENTS.md. When done, tick the acceptance criteria and write Done notes in the ticket.
-3. Commit after each ticket (one ticket = one commit, so a bad one is easy to undo).
-4. Bring the result back to Opus for review: "Review T05 against the ticket and architecture."
-5. Never let two AIs work on tickets that touch the same files at the same time.
+1. Open a fresh chat in Puku AI with the **Assigned Builder Model** for that ticket (do not run two tickets that touch `settings.rs` or `dictation.rs` simultaneously).
+2. Paste this prompt (replace the ticket file name):
+   > Read `AGENTS.md`, `docs/ARCHITECTURE.md`, and `docs/tasks/T10-postprocess.md`. Implement this ticket strictly within its listed files. Run `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` (in `app/src-tauri`), and `pnpm lint` (in `app`). When all checks pass, tick the acceptance criteria, add `## Done notes`, and follow the **GitHub sync & releases** section of `AGENTS.md` (version bump, NSIS build, push to `origin/main`, and publish the new Latest GitHub Release).
+3. Bring the result back to Antigravity: *"Review T10"* — Antigravity will audit the commit, benchmark numbers, and live GitHub Release before starting the next ticket.
 
-## Definition of "better than the others"
+## Definition of "Better Than the Others"
 
-We only claim it when `bench/results/latest.md` shows, on your recordings:
-- FreeVoice WER lower than Windows Voice Typing **and** ElevenLabs Scribe, and
-- term accuracy ≥ 95%, and
-- median release-to-text ≤ 400 ms.
+We claim victory when `bench/results/latest.md` shows, on your recordings:
+- FreeVoice pipeline WER lower than Windows Voice Typing **and** ElevenLabs Scribe,
+- Tech term accuracy **≥ 95%**, and
+- Median release-to-text **≤ 400 ms** (with zero lost dictations).

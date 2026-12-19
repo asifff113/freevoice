@@ -99,6 +99,7 @@ struct Session {
     /// Bytes of `live.text` already typed into the user's window.
     typed: usize,
     last_partial: Instant,
+    last_speech: Instant,
     started: Instant,
     peak_db: f32,
 }
@@ -257,6 +258,7 @@ impl Worker {
             live: Live::default(),
             typed: 0,
             last_partial: Instant::now(),
+            last_speech: Instant::now(),
             started: Instant::now(),
             peak_db: -100.0,
         });
@@ -316,9 +318,12 @@ impl Worker {
 
         let mut changed = self.decode_finished_segments();
         let speaking = self.vad.as_ref().is_some_and(|v| v.speaking());
-        if speaking {
+        if speaking || changed {
             if let Some(s) = self.session.as_mut() {
-                s.live.speech(s.audio.len());
+                s.last_speech = Instant::now();
+                if speaking {
+                    s.live.speech(s.audio.len());
+                }
             }
         }
         let due = self
@@ -352,6 +357,16 @@ impl Worker {
             tracing::info!("recording hit the 10 minute limit");
             let _ = self.notes.send(WorkerNote::Ended);
             self.finish(true);
+        } else if let Some(silent_for) = self.session.as_ref().map(|s| s.last_speech.elapsed()) {
+            let limit_secs = self.settings().auto_stop_silence_secs;
+            if silence_timed_out(silent_for, limit_secs) {
+                tracing::info!(
+                    silent_secs = silent_for.as_secs(),
+                    "recording auto-stopped after silence"
+                );
+                let _ = self.notes.send(WorkerNote::Ended);
+                self.finish_with(true, true);
+            }
         }
     }
 
@@ -401,6 +416,10 @@ impl Worker {
     }
 
     fn finish(&mut self, insert: bool) {
+        self.finish_with(insert, false);
+    }
+
+    fn finish_with(&mut self, insert: bool, silence_timeout: bool) {
         if self.session.is_none() {
             return;
         }
@@ -415,7 +434,9 @@ impl Worker {
             return;
         }
         self.set_state(DictationState::Finishing);
-        std::thread::sleep(POST_ROLL);
+        if !silence_timeout {
+            std::thread::sleep(POST_ROLL);
+        }
         if let (Some(mic), Some(vad), Some(s)) =
             (self.mic.as_mut(), &self.vad, self.session.as_mut())
         {
@@ -429,10 +450,15 @@ impl Worker {
         let (engine, hotwords) = (&self.engine, &self.hotwords);
         if let Some(s) = self.session.as_mut() {
             // Speech the VAD never confirmed (very short words): decode what's left if it wasn't
-            // silence.
+            // silence and is brief enough that it isn't a long stretch of room noise.
             let done = s.live.done_until();
             let rest = s.audio.len().saturating_sub(done);
-            if s.live.text.is_empty() && s.peak_db > -45.0 && rest > TARGET_RATE as usize / 4 {
+            if !silence_timeout
+                && s.live.text.is_empty()
+                && s.peak_db > -45.0
+                && rest > TARGET_RATE as usize / 4
+                && rest <= TARGET_RATE as usize * 3
+            {
                 s.live
                     .segment_end(&s.audio, done, rest, |w| decode_with(engine, hotwords, w));
             }
@@ -538,6 +564,12 @@ impl Worker {
             }
         }
     }
+}
+
+/// True when silence auto-stop is enabled (`limit_secs > 0`) and at least `limit_secs` have
+/// passed without speech.
+pub fn silence_timed_out(silent_for: Duration, limit_secs: u32) -> bool {
+    limit_secs > 0 && silent_for >= Duration::from_secs(u64::from(limit_secs))
 }
 
 /// The audio range to decode for a VAD segment: padded on both sides, never overlapping audio that
@@ -1045,6 +1077,11 @@ impl Live {
         }
         let win = self.window(audio, from, audio.len());
         let (text, words) = decode(&win);
+        // An opening breath or click decoded as lone punctuation (e.g. "." or ". ?") is not
+        // speech; ignore it so it never seeds commit state or context.
+        if self.text.is_empty() && !text.chars().any(char::is_alphanumeric) {
+            return false;
+        }
         let before = self.seg.preview();
         let window_ms = (win.len() / SAMPLES_PER_MS) as u32;
         let hold_ms = if self.ctx.is_empty() && window_ms < self.tuning.first_ms {
@@ -1088,6 +1125,10 @@ impl Live {
         }
         let win = self.window(audio, from, range.end);
         let (text, words) = decode(&win);
+        if self.text.is_empty() && !text.chars().any(char::is_alphanumeric) {
+            self.done_until = self.done_until.max(range.end);
+            return;
+        }
         let (commit, ctx_from) = self.seg.finish(&text, &words);
         self.apply(commit, true);
         self.ctx = ctx_from
@@ -1643,13 +1684,55 @@ mod tests {
 
     #[test]
     fn live_holds_back_punctuation_at_pauses() {
+        // Like `fake`, but places the first `ctx_words` words inside the leading `ctx_ms` context
+        // audio (just as a real decoder does) so time-checked alignment matches where the previous
+        // segment ended.
+        fn fake_ctx(
+            text: &str,
+            ctx_words: usize,
+            ctx_ms: u32,
+        ) -> impl FnOnce(&[f32]) -> (String, Vec<Word>) + '_ {
+            move |win: &[f32]| {
+                let ws: Vec<&str> = text.split_whitespace().collect();
+                let ms = (win.len() / SAMPLES_PER_MS) as u32;
+                let rest = ws.len().saturating_sub(ctx_words).max(1) as u32;
+                let rest_ms = ms.saturating_sub(ctx_ms);
+                let words = ws
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let (start_ms, end_ms) = if i < ctx_words && ctx_words > 0 {
+                            let c = ctx_words as u32;
+                            (
+                                ctx_ms * i as u32 / c,
+                                (ctx_ms * (i as u32 + 1) / c).saturating_sub(20),
+                            )
+                        } else {
+                            let j = (i - ctx_words) as u32;
+                            (
+                                ctx_ms + rest_ms * j / rest,
+                                (ctx_ms + rest_ms * (j + 1) / rest).saturating_sub(20),
+                            )
+                        };
+                        Word {
+                            text: t.into(),
+                            start_ms,
+                            end_ms,
+                            confidence: None,
+                        }
+                    })
+                    .collect();
+                (text.to_string(), words)
+            }
+        }
+
         let sec = TARGET_RATE as usize;
         let audio = vec![0.0f32; sec * 10];
         let mut live = Live {
             tuning: LiveTuning {
                 hold_ms: 0,
                 first_ms: 0,
-                ..LiveTuning::default()
+                lookback_ms: 850,
             },
             ..Live::default()
         };
@@ -1667,25 +1750,33 @@ mod tests {
         assert_eq!(live.text, "I asked chat GPT");
         // the sentence goes on: decoded with context, there is no full stop after all
         live.speech(sec * 4);
-        live.partial(&audio[..sec * 4], fake("I asked ChatGPT Astra is"));
+        let ctx_ms = (live.ctx.len() / SAMPLES_PER_MS) as u32;
+        live.partial(
+            &audio[..sec * 4],
+            fake_ctx("I asked ChatGPT Astra is", 3, ctx_ms),
+        );
         live.partial(
             &audio[..sec * 4 + 4000],
-            fake("I asked ChatGPT Astra is great"),
+            fake_ctx("I asked ChatGPT Astra is great", 3, ctx_ms),
         );
         assert_eq!(live.text, "I asked chat GPT Astra is");
         live.segment_end(
             &audio[..sec * 5],
             sec * 3,
             sec + 4000,
-            fake("I asked ChatGPT Astra is great."),
+            fake_ctx("I asked ChatGPT Astra is great.", 3, ctx_ms),
         );
         assert_eq!(live.text, "I asked chat GPT Astra is great");
         // a new sentence after a pause: the full stop is kept
         live.speech(sec * 6);
-        live.partial(&audio[..sec * 7], fake("Astra is great. Then we"));
+        let ctx_ms = (live.ctx.len() / SAMPLES_PER_MS) as u32;
+        live.partial(
+            &audio[..sec * 7],
+            fake_ctx("Astra is great. Then we", 3, ctx_ms),
+        );
         live.partial(
             &audio[..sec * 7 + 4000],
-            fake("Astra is great. Then we left"),
+            fake_ctx("Astra is great. Then we left", 3, ctx_ms),
         );
         assert_eq!(live.text, "I asked chat GPT Astra is great. Then we");
         // the decodes disagree about the full stop after "left": it stays, and the next word
@@ -1697,18 +1788,26 @@ mod tests {
             fake("Then we left."),
         );
         live.speech(sec * 9);
-        live.partial(&audio[..sec * 9], fake("Then we left. Wait for"));
-        live.partial(&audio[..sec * 9 + 4000], fake("then we left wait for my"));
+        let ctx_ms = (live.ctx.len() / SAMPLES_PER_MS) as u32;
+        live.partial(
+            &audio[..sec * 9],
+            fake_ctx("Then we left. Wait for", 3, ctx_ms),
+        );
+        live.partial(
+            &audio[..sec * 9 + 4000],
+            fake_ctx("then we left wait for my", 3, ctx_ms),
+        );
         assert_eq!(
             live.text,
             "I asked chat GPT Astra is great. Then we left. Wait for"
         );
         // stop: the rest, then the last held-back punctuation goes in
+        let done_ms = live.seg.committed_ms.unwrap_or(ctx_ms);
         live.segment_end(
             &audio[..sec * 10],
             sec * 8,
             sec + 4000,
-            fake("left. Wait for my approval?"),
+            fake_ctx("left. Wait for my approval?", 3, done_ms),
         );
         assert_eq!(
             live.text,
@@ -2096,6 +2195,23 @@ mod tests {
                 100.0 * *e as f32 / *n as f32,
                 pct(50),
                 pct(90)
+            );
+        }
+    }
+
+    #[test]
+    fn silence_timed_out_cases() {
+        let cases = [
+            (Duration::from_secs(3600), 0, false),
+            (Duration::from_millis(119_900), 120, false),
+            (Duration::from_secs(120), 120, true),
+            (Duration::from_secs(180), 180, true),
+        ];
+        for (silent_for, limit_secs, expected) in cases {
+            assert_eq!(
+                silence_timed_out(silent_for, limit_secs),
+                expected,
+                "silent_for={silent_for:?}, limit_secs={limit_secs}"
             );
         }
     }

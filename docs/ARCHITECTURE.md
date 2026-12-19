@@ -39,17 +39,22 @@ Open models to benchmark against the default (pick by results, not hype; leaderb
 The trick for speed is **segment-while-you-talk**: by the time you let go of the key, everything except the
 last few seconds is already transcribed. Release-to-text stays fast even for a two-minute prompt.
 
-**Live typing (user requirement, 2026-12-19):** words appear in the focused window while you speak. Parakeet
-is an offline model, so the segment still being spoken is re-transcribed every 250 ms and words are committed
-with a stable prefix (LocalAgreement-2): a word is typed once two decodes in a row agree on it (the newest
-decode's last word always waits). When the VAD closes the segment it is decoded once more and only the words
-not typed yet go in. Typed text is never taken back, so a late correction by the final decode is lost (rare,
-usually one word). Decode time grows ~45 ms per second of audio, so the window of partial decodes is capped
-at ~5 s: it moves up to a committed word (cut in a pause, using token times), keeping ~2 s of committed
-audio as context. That context is also kept across pauses (the next segment is decoded as context + new
-speech), so a pause doesn't read as a sentence end; the punctuation a segment ends with is held back until
-the next words show whether the sentence really ended (dropped only if two decodes in a row leave it out). Live chunks are typed as SendInput key events (no clipboard); the final flush uses the
-user's paste/type setting. The overlay shows only a voice wave, no text.
+**Two selectable delivery modes (`Settings.delivery_mode`, 2026-12-20):**
+1. **Precision Paste-on-Stop (`paste_on_stop`, default for vibe coding):** VAD-closed segments are decoded
+   in the background at each pause (beam width 4 when hotwords exist) without freezing words every 250 ms.
+   On stop (`POST_ROLL = 250 ms` on manual stop so trailing words like "Puku" are never clipped), the last
+   segment is decoded, the complete transcript passes once through `postprocess::run_pipeline` (and optional
+   AI cleanup), is saved to SQLite History first (Zero-Lost-Dictation guarantee), and is inserted in one shot.
+   `Esc` cancels cleanly with zero characters left in the editor, cutting word error rate roughly in half vs
+   live partial commits (~7% vs ~13–15% WER).
+2. **Live Stream (`live`):** words appear in the focused window while you speak. Parakeet is an offline model,
+   so the segment still being spoken is re-transcribed every 250 ms and words are committed with a stable prefix
+   (LocalAgreement-2): a word is typed once two decodes in a row agree on it (the newest decode's last word
+   always waits). When the VAD closes the segment it is decoded once more and only the words not typed yet go in.
+   Decode time grows ~45 ms per second of audio, so the window of partial decodes is capped at ~5 s: it moves up
+   to a committed word (cut in a pause, using token times), keeping ~2 s of committed audio as context across
+   pauses; segment-end punctuation is held back until the next words confirm whether the sentence ended. Live
+   chunks are typed as `SendInput` key events (no clipboard). The overlay shows only a voice wave, no text.
 
 **Default hotkey: Win+Space** (user's choice). Windows normally uses Win+Space to switch keyboard layout, so
 FreeVoice swallows Space while Win is held. Win+Space stops switching layouts while FreeVoice runs;
@@ -95,7 +100,9 @@ freevoice/
   samples into a ring buffer. A worker thread converts to mono and resamples to 16 kHz with `rubato`.
   Also emits a level meter (RMS of each 32 ms of audio, ~31×/s) for the overlay's voice wave.
 - **vad**: Silero VAD via sherpa-onnx. Trims leading/trailing silence (fewer hallucinated words) and cuts
-  segments at pauses. A segment is also force-cut at 25 s.
+  segments at pauses. A segment is also force-cut at 25 s. If Silero VAD detects no speech for
+  `auto_stop_silence_secs` (default 120 s; 0 = off), the dictation worker automatically stops recording and
+  resets the hotkey state.
 - **engine**: The `SttEngine` trait (below). `SherpaEngine` loads Parakeet or Whisper ONNX files. Models are
   loaded lazily on first use, kept warm, and unloaded after N minutes idle (setting) to keep RAM low.
   Hotwords from the dictionary are passed to the engine where the model supports them (transducer models do).
@@ -103,25 +110,34 @@ freevoice/
   (`Settings::hotwords()`), passed per decode in `EngineCtx::hotwords` (per-stream in sherpa-onnx, no reload
   when the list changes). They need `modified_beam_search`, so the model loads with beam width 2 when the
   user has any hotwords and with `greedy_search` (fastest) when not (`DecodeOptions::for_hotwords`).
-- **postprocess**: An ordered list of pure functions `fn(&str, &Ctx) -> String`, each tested on its own:
-  1. `dictionary`: case-insensitive whole-word and phrase replacements ("cloud code" → "Claude Code",
-     "pee npm" → "pnpm"). User-editable. Matching ignores the spaces between words, so each of "My words"
-     is also an entry (word → word) that fixes case and splits ("chat GPT", "Chat G P T" → "ChatGPT").
-     Live typing types a few words at a time and never takes text back, so a match split across two
-     chunks can't be fixed after typing: `dictionary::open_tail` tells the typer which last words may
-     start a longer match, to hold them until the next words commit.
+- **postprocess**: An ordered list of pure functions `fn(&str, &PostCtx) -> String` (< 2 ms total), each tested on its own:
+  1. `defaults` + `dictionary` + `phonetic`:
+     - **Built-in Vibe-Coding Pack (`Settings.default_pack_on`, default `true`):** ~120 curated AI/developer hotwords
+       (`Claude`, `Opus`, `Sonnet`, `DeepSeek`, `DeepSeek Flash`, `Puku`, `Gemini`, `ChatGPT`, `Tauri`, `pnpm`, `.env`, etc.)
+       plus explicit phonetic/context rules so accuracy is high out of the box.
+     - `dictionary`: case-insensitive whole-word and phrase replacements ("cloud code" → "Claude Code",
+       "pee npm" → "pnpm"), plus `ContextRule` (`require_nearby` checked against current text + `prev_text`, e.g.
+       "Pokemon" → "Puku" or "cloud" → "Claude" near AI/model words). Matching ignores spaces between words, so each
+       vocabulary term fixes splits and casing ("chat GPT", "Chat G P T" → "ChatGPT"). `dictionary::open_tail` holds
+       trailing partial prefixes during live typing.
+     - `phonetic`: accent-tolerant vowel-invariant consonant-skeleton matching on multi-syllable vocabulary terms
+       (skeleton length ≥ 5, matching initial sound) so vowel shifts like "deep sick flush" → "DeepSeek Flash",
+       "Post GraceQL" → "PostgreSQL", and "Cilero VAD" → "Silero VAD" snap cleanly without manual rules.
   2. `commands`: spoken commands: "new line", "new paragraph", "full stop", "comma", "question mark",
-     "open quote / close quote", "bullet point". Can be turned off.
-  3. `format`: capitalization after sentence ends, spacing around punctuation, optional "remove fillers"
-     (um, uh, you know), numbers ("twenty five" → "25" only in safe contexts).
-  4. `llm` (optional, off by default): sends text to a local model (Ollama) or Claude Haiku to fix grammar,
-     remove repetition and self-corrections ("at 5, no, at 6" → "at 6"). Has a strict prompt: never add
-     content, never answer the text. Timeout 1.5 s; on timeout, use the non-LLM text.
-- **output**: Saves the clipboard, puts the text on it, sends `Ctrl+V` with `SendInput`, waits ~150 ms,
+     "open quote / close quote", "bullet point", "backtick". Guarded against mid-sentence false triggers; can be turned off.
+  3. `format`: capitalization after sentence ends, `prev_text`-aware lowercasing of false mid-sentence decode capitals
+     (unless proper noun / vocabulary / "I"), spacing around punctuation, doubled-word & stutter collapse ("and and" → "and"),
+     optional "remove fillers" (um, uh, er, ah), spoken decimals/versions ("four point eight" → "4.8"), backtick protection.
+  4. `llm` (optional, off by default): sends text (plus active vocabulary list) to a local model (Ollama on GPU) or
+     fast cloud API (Claude / OpenAI-compatible, key in Credential Manager) to fix grammar, remove repetition and
+     self-corrections ("at 5, no, at 6" → "at 6"). Strict prompt: never add content, never answer the text. Timeout fallback.
+- **output**: Saves the clipboard, puts the text on it, sends `Ctrl+V` with `SendInput`, waits ~150–250 ms,
   restores the old clipboard. Fallback mode types characters with `SendInput` (KEYEVENTF_UNICODE) for apps
-  that block pasting. Optional "add trailing space".
-- **history**: Last 500 transcripts (raw text, final text, engine, timings, app name). Optional: keep the audio
-  too, so a wrong transcript can be fixed and turned into a new benchmark sample with one click.
+  that block pasting. On insertion failure (e.g. elevated admin window), leaves text on clipboard so nothing is lost.
+  Optional "add trailing space".
+- **history**: SQLite (`rusqlite` bundled) storing the last 500 transcripts (raw text, final text, engine, timings,
+  foreground app `.exe` name). **Written before `insert_text`** so a lost-focus dictation is never lost. Fixing a
+  transcript in History ("learn this fix") diffs words and adds split/case fixes to `vocabulary` or sound-alikes to `dictionary`.
 - **UI** (React): a small always-on-top **overlay pill** near the bottom of the screen (a live voice wave
   while recording, a shimmer while finishing, short text only for errors; no transcript text), a **Settings** window (hotkey, mic, model, dictionary, cleanup, startup), and a
   **History** window (copy, re-paste, edit and "learn this fix" → adds a dictionary entry).
@@ -148,10 +164,23 @@ pub trait SttEngine: Send + Sync {
 }
 
 // postprocess/mod.rs
-pub struct PostCtx { pub dictionary: Vec<(String, String)>, pub commands_on: bool,
-                     pub remove_fillers: bool, pub llm: Option<LlmConfig> }
+pub struct ContextRule { pub from: String, pub to: String, pub require_nearby: Vec<String> }
+
+#[derive(Default)]
+pub struct PostCtx {
+    pub dictionary: Vec<(String, String)>,
+    pub context_rules: Vec<ContextRule>,
+    pub vocabulary: Vec<String>,          // eligible for phonetic matching & case protection
+    pub prev_text: Option<String>,         // already-typed text in this dictation (live chunks)
+    pub commands_on: bool,
+    pub remove_fillers: bool,
+    pub llm: Option<LlmConfig>,
+}
 pub fn run_pipeline(raw: &str, ctx: &PostCtx) -> String;   // non-LLM steps, must be fast (< 2 ms)
 pub async fn run_llm(text: &str, cfg: &LlmConfig) -> anyhow::Result<String>;
+
+// settings.rs (delivery mode)
+pub enum DeliveryMode { PasteOnStop, Live }
 
 // output/inserter.rs
 pub enum InsertMode { Paste, Type }

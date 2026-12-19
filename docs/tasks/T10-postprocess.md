@@ -1,110 +1,143 @@
-# T10: Post-processing: dictionary, spoken commands, formatting
+# T10: Post-processing v2: Vibe-Coding Pack, Phonetic Matcher, Commands & Formatting
 
-**Depends on:** T03 (can start before T08). **Suggested AI:** DeepSeek or Sonnet.
-**Files:** `app/src-tauri/src/postprocess/` (except `llm.rs`)
+**Depends on:** T03. **Assigned Builder Model:** **DeepSeek Flash** (in Puku AI) or **Gemini Helium**.
+**Files:**
+- `app/src-tauri/src/postprocess/mod.rs`
+- `app/src-tauri/src/postprocess/defaults.rs` (new)
+- `app/src-tauri/src/postprocess/dictionary.rs`
+- `app/src-tauri/src/postprocess/phonetic.rs` (new)
+- `app/src-tauri/src/postprocess/commands.rs`
+- `app/src-tauri/src/postprocess/format.rs`
+- `app/src-tauri/src/settings.rs`
+- `app/src/api.ts`
+- `app/src/windows/Settings.tsx`
+
+*(Do **not** modify `engine/sherpa.rs` or `dictation.rs` in this ticket.)*
+
+## What Already Exists (Do Not Break)
+- `engine/sherpa.rs` already implements dynamic Beam-2 hotword biasing.
+- `postprocess/dictionary.rs` already implements `apply(text, dict)` (space-insensitive whole-word/phrase matching) and `open_tail(text, dict)` (live-typing tail hold-back). Keep all existing tests in `dictionary.rs` passing.
+- `commands.rs` and `format.rs` are currently 1-line stubs.
 
 ## Goal
-Pure, fast, well-tested text fixes that make output read like typed text and spell the user's words right.
+Make dictated output read like clean typed text and recognize AI/developer terms out of the box—even when spoken with vowel shifts or pauses. Specifically, an input like:
+> `"Four point eight and another  deep sick flush model and and another is Pokemon"`
 
-## Details
-- `run_pipeline(raw, ctx)` runs, in order: dictionary → commands → format. Total < 2 ms for 500 words.
-- **Dictionary:** entries `from → to`, case-insensitive, whole words/phrases only, longest match first.
-  Ship defaults: "cloud code"→"Claude Code", "claude"/"clawed"→"Claude" (only when followed by a model or
-  product word like "Opus", "Sonnet", "Code", "AI" OR when the user enables "always"), "open ai"→"OpenAI",
-  "chat gpt"→"ChatGPT", "get hub"→"GitHub", "pee npm"/"p npm"→"pnpm", "tory"/"towery"→"Tauri" (with
-  context word "app"/"Rust"), "next js"→"Next.js", "dot env"→".env", "jason"→"JSON" (only in tech context).
-  Context-dependent rules are allowed: `{ from, to, require_nearby: ["opus","sonnet",...] }`.
-  Dictionary `to` words are also returned as hotwords for the engine.
-- **Spoken commands** (when on): "new line"→`\n`, "new paragraph"→`\n\n`, "full stop"/"period"→".",
-  "comma"→",", "question mark"→"?", "exclamation mark"→"!", "colon"→":", "open quote"/"close quote"→`"`,
-  "open bracket"/"close bracket"→`(`/`)`, "bullet point"→`\n- `. Only when spoken as a separate phrase,
-  not inside a sentence like "the comma operator" (use simple heuristics + tests).
-- **Format:** collapse spaces, no space before `.,?!:`, capitalize after `.?!` and newlines, capitalize "I",
-  remove fillers (um, uh, er, ah, "you know" only at clause start) when the setting is on, fix doubled words
-  ("the the"). Don't touch text inside backticks.
-- Table-driven tests: at least 60 cases including tricky ones.
+must deterministically transform in `< 1 ms` into:
+> `"4.8 and another DeepSeek Flash model and another is Puku"`
+
+and `"I um do research I do prompt ."` must become `"I do research I do prompt."`.
+
+## Specification
+
+### 1. Upgraded `PostCtx` Contract (`app/src-tauri/src/postprocess/mod.rs`)
+Keep `#[derive(Debug, Clone, Default, PartialEq)]` on `PostCtx` so existing callers using `..Default::default()` continue to compile without changes:
+
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContextRule {
+    pub from: String,
+    pub to: String,
+    pub require_nearby: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PostCtx {
+    pub dictionary: Vec<(String, String)>,
+    pub context_rules: Vec<ContextRule>,
+    /// Terms eligible for accent-tolerant phonetic matching and proper-noun case protection.
+    pub vocabulary: Vec<String>,
+    /// Already-typed text earlier in this dictation (for live chunks & cross-chunk context).
+    pub prev_text: Option<String>,
+    pub commands_on: bool,
+    pub remove_fillers: bool,
+    pub llm: Option<LlmConfig>,
+}
+```
+
+Pipeline execution order in `run_pipeline(raw: &str, ctx: &PostCtx) -> String`:
+1. `dictionary::apply(text, &ctx.dictionary)`
+2. `dictionary::apply_context(text, &ctx.context_rules, ctx.prev_text.as_deref())`
+3. `phonetic::apply(text, &ctx.vocabulary)`
+4. If `ctx.commands_on`: `commands::apply(text)`
+5. `format::apply(text, ctx)`
+
+Total runtime for 500 words with 120+ terms must stay `< 2 ms` in release builds.
+
+### 2. Built-in Vibe-Coding & AI Pack (`app/src-tauri/src/postprocess/defaults.rs` + `settings.rs`)
+- Add `pub default_pack_on: bool` to `Settings` in `settings.rs` (default: `true`), `app/src/api.ts`, and a checkbox `"Built-in AI & developer vocabulary"` under **My words** in `app/src/windows/Settings.tsx`.
+- In `defaults.rs`, define:
+  - `pub fn vocabulary() -> &'static [&'static str]`: ~100–120 essential AI & developer terms:
+    - **AI / Agents:** `Anthropic`, `Antigravity`, `Astra`, `ChatGPT`, `Claude`, `Claude Code`, `Copilot`, `Cursor`, `DeepSeek`, `DeepSeek Flash`, `ElevenLabs`, `Gemini`, `Groq`, `Haiku`, `Hugging Face`, `Llama`, `MCP`, `Nemotron`, `Ollama`, `OpenAI`, `OpenRouter`, `Opus`, `Parakeet`, `Puku`, `Puku AI`, `Qwen`, `Scribe`, `Silero`, `Sonnet`, `Whisper`
+    - **Dev / Stack:** `.env`, `API`, `async`, `await`, `Bash`, `Cargo`, `Clippy`, `Cloudflare`, `CSS`, `CSV`, `CUDA`, `DirectML`, `Docker`, `ESLint`, `FastAPI`, `GitHub`, `GitHub Actions`, `GraphQL`, `gRPC`, `HTML`, `HTTP`, `HTTPS`, `JavaScript`, `JSON`, `JWT`, `Kubernetes`, `Linux`, `localhost`, `Markdown`, `MSVC`, `Next.js`, `Node.js`, `npm`, `NSIS`, `NVIDIA`, `OAuth`, `ONNX`, `pnpm`, `Postgres`, `PostgreSQL`, `PowerShell`, `Prisma`, `PyTorch`, `Python`, `React`, `Redis`, `regex`, `REST`, `Rust`, `rustup`, `serde`, `sherpa-onnx`, `SQL`, `SQLite`, `Supabase`, `Tailwind`, `Tauri`, `Tokio`, `TOML`, `TypeScript`, `URL`, `uv`, `VAD`, `Vercel`, `Vite`, `VS Code`, `WASAPI`, `WebAssembly`, `WebSocket`, `WebView2`, `Win32`, `Windows`, `YAML`
+  - `pub fn rules() -> Vec<ContextRule>`:
+    - **Unconditional sound-alikes (`require_nearby` empty):**
+      `"deep sick" → "DeepSeek"`, `"deep sick flush" → "DeepSeek Flash"`, `"deep seek flush" → "DeepSeek Flash"`, `"dipsy" → "DeepSeek"`, `"drip seek" → "DeepSeek"`, `"pucu" → "Puku"`, `"opa's" → "Opus"`, `"opas" → "Opus"`, `"cloud code" → "Claude Code"`, `"11 laps" → "ElevenLabs"`, `"eleven labs" → "ElevenLabs"`, `"wave view 2" → "WebView2"`, `"wave view two" → "WebView2"`, `"web view two" → "WebView2"`, `"post graceql" → "PostgreSQL"`, `"post grace ql" → "PostgreSQL"`, `"cilero" → "Silero"`, `"sharper onnx" → "sherpa-onnx"`, `"sherpa onnx" → "sherpa-onnx"`, `"x lint" → "ESLint"`, `"thalwin" → "Tailwind"`, `"type skipped" → "TypeScript"`, `"dot env" → ".env"`, `"pee npm" → "pnpm"`, `"p npm" → "pnpm"`, `"next js" → "Next.js"`, `"get hub" → "GitHub"`, `"local host" → "localhost"`
+    - **Context-gated rules (`require_nearby` non-empty):**
+      - `"pokemon" → "Puku"` near `["model", "models", "ai", "ide", "opus", "deepseek", "claude", "gemini", "agent", "code", "flash"]`
+      - `"deep secret" → "DeepSeek"` near `["model", "models", "ai", "gemini", "chatgpt", "claude", "opus", "answer", "answers"]`
+      - `"cloud" → "Claude"` and `"clawed" → "Claude"` near `["opus", "sonnet", "haiku", "code", "ai", "model", "models", "prompt", "agent", "anthropic", "chatgpt", "gemini", "deepseek", "limit"]`
+      - `"tower" → "Tauri"` and `"towery" → "Tauri"` near `["app", "rust", "backend", "webview", "webview2", "window", "vite", "cargo", "installer"]`
+      - `"byte" → "Vite"` near `["react", "vue", "svelte", "build", "bundle", "frontend", "dev", "typescript"]`
+      - `"jason" → "JSON"` near `["file", "api", "parse", "schema", "object", "data", "config", "settings", "format"]`
+- In `Settings::hotwords()` and `Settings::post_ctx()`:
+  - Put user `dictionary` and user `vocabulary` **first** (so user rules override defaults), then append `defaults::vocabulary()` and `defaults::rules()` when `self.default_pack_on` is `true` (deduplicating case-insensitively).
+  - Include user `dictionary` entries that have non-empty `require_nearby` in `PostCtx.context_rules`.
+
+### 3. Context Rules in `dictionary.rs`
+- Add `pub fn apply_context(text: &str, rules: &[ContextRule], prev_text: Option<&str>) -> String`:
+  - A rule is active if `require_nearby` is empty OR any word in `require_nearby` matches (case-insensitive whole word, stripping outer punctuation) any word in `text` or `prev_text`.
+  - Active rules are applied using the existing `apply()` longest-match whole-word logic.
+- Do not touch text inside backticks (`` `...` ``).
+
+### 4. Accent-Tolerant Phonetic Matcher (`app/src-tauri/src/postprocess/phonetic.rs`)
+Solves non-US vowel shifts (`seek ↔ sick`, `flash ↔ flush`, `Silero ↔ Cilero`, `PostgreSQL ↔ Post GraceQL`) automatically for any multi-syllable vocabulary term:
+- `pub fn phonetic_key(s: &str) -> String`:
+  1. Lowercase; normalize standalone number words `"zero".."twelve"` to `"0".."12"`.
+  2. Across characters (ignoring spaces, hyphens, dots, apostrophes):
+     - `ph` → `'f'`, `sh` → `'S'`, `ch` → `'C'`, `th` → `'T'`, `ck` / `q` → `'k'`
+     - `c` before `e, i, y` → `'s'`; other `c` → `'k'`
+     - Keep digits `'0'..='9'`; drop vowels (`a, e, i, o, u, y`) and non-initial `h` / `w`; collapse adjacent duplicate skeleton characters (`ss` → `s`, `ll` → `l`, `tt` → `t`).
+- `pub fn apply(text: &str, vocabulary: &[String]) -> String`:
+  - Only compile vocabulary entries whose `phonetic_key` length is **`>= 5` characters** (strict guard so short common English words are never false-matched).
+  - Over tokenized word spans `1..=(term_words + 2)` (respecting backtick protection and stopping at internal sentence punctuation just like `dictionary.rs`), if a span's `phonetic_key` **exactly equals** a compiled vocabulary entry's `phonetic_key` AND their leading sound class matches, replace the span with the vocabulary entry while preserving outer punctuation and whitespace.
+
+### 5. Spoken Commands (`app/src-tauri/src/postprocess/commands.rs`)
+- Protect text inside backticks (`` `...` ``).
+- Replace spoken command phrases (case-insensitive):
+  - `"new line"` → `"\n"`, `"new paragraph"` → `"\n\n"`, `"bullet point"` → `"\n- "`
+  - `"full stop"` → `"."`
+  - `"question mark"` → `"?"`, `"exclamation mark"` / `"exclamation point"` → `"!"`
+  - `"open quote"` → `"\""`, `"close quote"` → `"\""`
+  - `"open parenthesis"` / `"open bracket"` → `"("`, `"close parenthesis"` / `"close bracket"` → `")"`
+  - `"backtick"` → `` "`" ``
+- **Literal-prose guard:** Do **not** trigger a punctuation command when immediately preceded by `"a"`, `"an"`, `"the"`, `"every"`, `"any"` or immediately followed by `"operator"`, `"character"`, `"key"`, `"symbol"`, `"mark"`, `"in"`, `"is"` (e.g., `"the question mark operator"` and `"use a backtick character"` must remain literal words). Only replace `"comma"`, `"colon"`, or `"period"` when isolated by surrounding pause punctuation or at the very end of the text, never inside phrases like `"the comma in this list"` or `"time period"`.
+
+### 6. Smart Formatting (`app/src-tauri/src/postprocess/format.rs`)
+- **Backtick protection:** Never modify substrings inside `` `...` ``.
+- **Chunk leading-space preservation:** If `raw` begins with `' '` (a live mid-sentence chunk such as `" chat GPT is"`), preserve that single leading `' '` unless the output starts with closing punctuation (`.`, `,`, `?`, `!`, `:`, `;`) or `\n`.
+- **Filler removal (`ctx.remove_fillers`):** Remove standalone whole-word fillers `um`, `uh`, `erm`, `er`, `ah`, `hmm` (case-insensitive) and any redundant adjacent comma (`"I, um, do"` → `"I do"`, `"So, uh, yes"` → `"So, yes"`).
+- **Doubled-word & stutter collapse:** Collapse immediate case-insensitive word repeats (`"and and"` → `"and"`, `"is is"` → `"is"`, `"the the"` → `"the"`, `"I I"` → `"I"`, excluding `"had had"` and `"that that"`), plus immediate 2-word stutters (`"it is it is"` → `"it is"`).
+- **Spoken decimals & versions:** Convert `<num> point <num>` → `<d1>.<d2>` (`"Four point eight"` → `"4.8"`, `"Opus five point five"` → `"Opus 5.5"`, `"zero point one"` → `"0.1"`, `"three point twelve"` → `"3.12"`) when both sides are digits or number words (`zero`/`oh` through `ninety nine`). Never touch `"make a point"` or `"good point"`.
+- **Whitespace & punctuation tidy:**
+  - Collapse multiple horizontal spaces (`"   "` → `" "`) while preserving `\n` and `\n\n`.
+  - Remove space before `.,?!:;` (`"I do prompt ."` → `"I do prompt."`).
+  - Remove space immediately inside `(` / `)` (`"( hello )"` → `"(hello)"`).
+- **Capitalization & `ctx.prev_text` false-capital fix:**
+  - Standalone `"i"` and contractions `"i'm"`, `"i've"`, `"i'll"`, `"i'd"` → `"I"`, `"I'm"`, `"I've"`, `"I'll"`, `"I'd"`.
+  - Capitalize the first word after `.`, `?`, `!`, or `\n` (unless that word starts intentionally lowercase/symbol in `ctx.vocabulary`, e.g., `pnpm`, `.env`, `sherpa-onnx`, `async`).
+  - When `ctx.prev_text` is `Some(prev)`: if `prev.trim_end()` is non-empty and does **not** end with `.`, `?`, `!`, `:`, or `\n`, and the chunk's first word is simple Titlecase (`"The"`, `"It"`, `"Your"` — Parakeet's decode-window artifact), lowercase its first letter **unless** it is `"I"`/`"I'*"` or matches a capitalized term in `ctx.vocabulary` or `ctx.dictionary` (`"Claude"`, `"Windows"`, `"Puku"`).
 
 ## Acceptance criteria
-- [ ] All tests pass; coverage of each rule
-- [x] Bench term accuracy goes up after the dictionary (numbers in Done notes)
-- [x] < 2 ms for 500 words (simple benchmark test) (dictionary step; commands/format not built yet)
+- [ ] Table-driven unit tests (≥ 60 cases across `dictionary`, `phonetic`, `commands`, `format`, and full `run_pipeline`) all pass, including `"Four point eight and another  deep sick flush model and and another is Pokemon"` → `"4.8 and another DeepSeek Flash model and another is Puku"` and `"I um do research I do prompt ."` → `"I do research I do prompt."`
+- [ ] Live chunk spacing test (`" chat GPT is"` → `" ChatGPT is"`) and mid-sentence `prev_text` false-capital tests (`prev = "something"`, raw = `" The currently"` → `" the currently"`) pass
+- [ ] Full `run_pipeline` benchmark test runs 500+ words with default pack enabled in `< 2 ms` (release) / `< 50 ms` (debug)
+- [ ] `default_pack_on` setting defaults to `true`, round-trips in `settings.rs` / `Settings.tsx`, and feeds `Settings::hotwords()`
+- [ ] `cargo fmt --check`, `cargo clippy -- -D warnings` (zero warnings), `cargo test --lib postprocess` + `cargo test --lib settings`, and `pnpm lint` all pass
 
 ## Questions
-- (2026-12-19, from live typing in T09) `run_pipeline` is now called on small chunks of a few words,
-  typed while the user talks, usually mid-sentence. Rules like "capitalize after `.?!`" or "capitalize the first
-  word" must not fire at the start of a chunk unless the previously typed text ends a sentence, and spoken
-  commands ("new line") may be split across chunks. Suggest adding `prev_text: Option<String>` (text already
-  typed in this dictation) to `PostCtx` (contract change, ARCHITECTURE §5) and lowercasing a chunk's first word
-  when Parakeet capitalised it only because it started a decode window.
 
 ## Done notes
 
-### 2026-12-19: dictionary step + engine hotwords ("My words"), brought forward for the user's terms
-User report: "ChatGPT Astra" came out as "Chat GPT Astra … chat GPT Astra … Chat GPT Estra". Built only the
-dictionary part of this ticket plus decode-time hotwords; spoken commands and formatting are still to do
-(first criterion stays open).
-
-**What's built**
-- Decode-time biasing works for Parakeet TDT in sherpa-onnx 2.0.4 (`OfflineTransducerModifiedBeamSearchNeMoDecoder`
-  + per-stream hotwords). `SherpaEngine` (`engine/sherpa.rs`): `DecodeOptions` / `with_options`;
-  `DecodeOptions::for_hotwords(true)` = `modified_beam_search`, beam width 2, hotwords score 2.0; `false`
-  (and `SherpaEngine::new`) = greedy as before. `EngineCtx::hotwords` go in per decode via
-  `create_stream_with_hotwords` (no reload when the list changes). sherpa-onnx encodes hotwords with a
-  SentencePiece vocab, which Parakeet doesn't ship: `bpe.vocab` is generated from `tokens.txt` (score = -id,
-  as SentencePiece BPE does) next to the model on first beam load. Terms with characters the tokens can't spell
-  are dropped (one `<unk>` term makes sherpa-onnx skip all of them). `words_from_tokens` / `Transcript.words`
-  untouched; beam search still returns token times.
-- `postprocess/dictionary.rs`: `apply` = case-insensitive whole-word/phrase replacement, longest match first,
-  keeps surrounding punctuation, and **ignores the spaces between words**, so entry "ChatGPT" also fixes
-  "chat GPT", "Chat G P T", "chatgpt". Punctuation inside a candidate match stops it ("chat. GPT" stays).
-  `run_pipeline` now runs it. 0.19 ms for 546 words with 103 entries (release).
-- `open_tail(text, dict)`: live typing never takes text back, so a match split across two typed chunks
-  ("Chat" typed, then "GPT") can't be fixed afterwards. `open_tail` returns where the last words may be the
-  start of a longer entry (" Chat" when "ChatGPT" is an entry); the typer holds that tail until the next
-  words commit or the hotkey is released. Only tails of 3+ letters are held (not "a", "as").
-- Settings: `vocabulary: Vec<String>` ("My words", max 500), `Settings::hotwords()` (My words + every
-  dictionary `to`), `Settings::post_ctx()` (dictionary pairs, then word → word for each of My words;
-  `require_nearby` entries left out until context rules exist). Settings window: "My words" box (one per
-  line) and "Replacements" box (`estra -> Astra` per line). `api.ts` has `vocabulary`.
-- No §5 contract changed (EngineCtx, PostCtx, run_pipeline as specified). ARCHITECTURE §4 updated.
-
-**Wired (2026-12-19, live-typing session):** `dictation.rs` now loads the engine with
-`DecodeOptions::for_hotwords(..)` (engine key `(model, threads, hotwords on)`), snapshots `settings.hotwords()`
-when a dictation starts and passes them to every decode, and `type_pending` uses `settings.post_ctx()` and holds
-back the `open_tail` while talking (`s.typed += cut`). A test checks the pipeline keeps a chunk's leading space.
-
-**Numbers** (i9-13900HX, CPU, 4 threads; machine was busy with the running app and other builds, so absolute
-times are high; configs were interleaved so they are comparable)
-- Test clips (`app/src-tauri/testdata/vocab_sapi_{0,1}.wav`, Windows TTS saying "ChatGPT Astra" 3× each):
-  greedy 1/6 "ChatGPT"; beam 2 + hotwords ChatGPT, Astra: 6/6 "ChatGPT Astra" (scores 1, 2, 3 all work;
-  beam 1 misses one, beam 4 same result as 2).
-- Bench, 110 clips, 60 terms from `bench/terms.txt` as hotwords + dictionary (`terms_on_bench`):
-
-  | config | term accuracy (73) | WER whole clip |
-  |---|---|---|
-  | greedy (before) | 65.8% | 8.70% |
-  | greedy + dictionary | 67.1% | 8.57% |
-  | beam 2 + hotwords | 76.7% | 7.34% |
-  | beam 2 + hotwords + dictionary | 78.1% | 7.21% |
-
-- Live typing (`live_vs_whole`, all 110 clips): greedy WER 15.23%, beam 2 (no hotwords) 14.82%, beam 2 + 60
-  hotwords **12.44%**; typing lag unchanged (median 0.64 → 0.60 s, p90 1.12 → 1.11 s).
-- Decode cost (`decode_cost`, median of 11 interleaved runs, 60 hotwords): 2 s window greedy 185 / beam 2 + hw
-  229 ms (+44); 5 s 407 / 403 (noise); 15 s 876 / 884 (+8). Whole bench, summed: +6.8%. Hotwords themselves
-  cost ~nothing; the cost is beam search, so users with no words stay on greedy. Beam 4 cost +80–200 ms per
-  decode, which is why the width is 2. Release → text: the last decode is ≤ 5 s of audio, so + ≤ ~45 ms.
-- Commands: `cargo test --release hotwords_on_audio|decode_cost|terms_on_bench -- --ignored --nocapture`;
-  env `FV_BEAM=2`, `FV_HW_SCORE`, `FV_DECODE=greedy`, `FV_HOTWORDS="ChatGPT,Astra"` (test builds only) also
-  apply to the bench tests in `dictation.rs`.
-
-**Files:** `engine/sherpa.rs`, `postprocess/dictionary.rs`, `postprocess/mod.rs`, `settings.rs`, `src/api.ts`,
-`src/windows/Settings.tsx`, `src/styles.css`, `testdata/vocab_sapi_{0,1}.wav` (new), `docs/ARCHITECTURE.md`.
-
-**Left / caveats**
-- "Estra" → "Astra" is fixed by hotwords on TTS audio; on the user's voice it's untested. If it still comes out
-  "Estra", add the replacement `estra -> Astra` (works today, tested). Hotwords can also pull a similar word
-  toward a term (e.g. "extra" → "Astra"); none showed up in the bench (WER went down), but watch for it.
-- A word from My words is applied everywhere: adding "Rust" capitalises every "rust".
-- `require_nearby` context rules, spoken commands, formatting: still to do in this ticket.
-- `cargo clippy -D warnings` currently fails only on `dictation.rs:726` (`Commit::is_empty` unused), from the
-  other session's work in progress.
+### 2026-12-19 (Phase 1 — already in repo): basic `dictionary.rs` + engine hotwords ("My words")
+- Built `engine/sherpa.rs` Beam-2 per-stream hotwords + `bpe.vocab` generation, `postprocess/dictionary.rs` (`apply` + `open_tail`), and `Settings.vocabulary`. Bench term accuracy rose from 65.8% → 78.1% with 60 terms before phonetic matching, context rules, spoken commands, or formatting.

@@ -23,6 +23,7 @@ export interface LlmConfig {
 export interface Settings {
   hotkey: string;
   hotkey_mode: HotkeyMode;
+  auto_stop_silence_secs: number;
   mic_id: string | null;
   keep_mic_warm: boolean;
   model_id: string;

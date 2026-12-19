@@ -38,3 +38,13 @@ Read this whole file before you write code. Then read `docs/ARCHITECTURE.md` and
 ## Privacy
 - No network calls unless the user turned on a cloud feature in Settings. No telemetry. No analytics.
 - API keys are stored in Windows Credential Manager (`keyring` crate), never in plain JSON settings.
+
+## GitHub sync & releases (mandatory for every AI, model, chat, and IDE)
+- **Never leave finished work only on local disk.** Every completed ticket or doc update must be committed and pushed to `origin/main` (`git push origin main`) once all checks pass.
+- **Every user-facing change under `app/` or `scripts/setup-models.ps1` must publish a new GitHub Release** so any user downloading FreeVoice gets the latest installer immediately:
+  1. Verify `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` (0 failures), and `pnpm lint` all pass.
+  2. Bump the version in sync across `app/package.json`, `app/src-tauri/Cargo.toml`, and `app/src-tauri/tauri.conf.json` (patch `0.1.x` for fixes/small features, minor `0.x.0` for milestones).
+  3. Build the release NSIS installer (`cd app; pnpm tauri build`) and verify `FreeVoice_<ver>_x64-setup.exe` is ≤ 20 MB.
+  4. Commit, tag `v<ver>`, and push branch + tag: `git push origin main --tags`.
+  5. Publish the GitHub Release as `Latest` (`gh release create v<ver> ... --title "FreeVoice v<ver>" --latest`) attaching **both** `FreeVoice_<ver>_x64-setup.exe` and `scripts/setup-models.ps1`, with release notes and SHA-256 checksums.
+- Docs-only or `bench/`-only changes must still be committed and pushed to `origin/main`, without bumping the installer version.
