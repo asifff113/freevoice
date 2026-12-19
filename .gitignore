@@ -15,3 +15,29 @@ Thumbs.db
 # Secrets
 .env
 .env.*
+
+# Speech models and anything ONNX (never commit; they are downloaded by scripts/setup-models.ps1)
+*.onnx
+*.onnx.data
+tokens.txt
+models/
+*.tar.bz2
+
+# Eval lab: your own voice recordings, results and Python envs
+bench/recordings/
+bench/results/
+bench/models/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# User settings / history written by the app, logs, installers built locally
+settings.json
+history.db
+*.log
+*.exe
+*.msi
+
+# Local tooling
+.claude/

@@ -39,6 +39,22 @@ Open models to benchmark against the default (pick by results, not hype; leaderb
 The trick for speed is **segment-while-you-talk**: by the time you let go of the key, everything except the
 last few seconds is already transcribed. Release-to-text stays fast even for a two-minute prompt.
 
+**Live typing (user requirement, 2026-12-19):** words appear in the focused window while you speak. Parakeet
+is an offline model, so the segment still being spoken is re-transcribed every 250 ms and words are committed
+with a stable prefix (LocalAgreement-2): a word is typed once two decodes in a row agree on it (the newest
+decode's last word always waits). When the VAD closes the segment it is decoded once more and only the words
+not typed yet go in. Typed text is never taken back, so a late correction by the final decode is lost (rare,
+usually one word). Decode time grows ~45 ms per second of audio, so the window of partial decodes is capped
+at ~5 s: it moves up to a committed word (cut in a pause, using token times), keeping ~2 s of committed
+audio as context. That context is also kept across pauses (the next segment is decoded as context + new
+speech), so a pause doesn't read as a sentence end; the punctuation a segment ends with is held back until
+the next words show whether the sentence really ended (dropped only if two decodes in a row leave it out). Live chunks are typed as SendInput key events (no clipboard); the final flush uses the
+user's paste/type setting. The overlay shows only a voice wave, no text.
+
+**Default hotkey: Win+Space** (user's choice). Windows normally uses Win+Space to switch keyboard layout, so
+FreeVoice swallows Space while Win is held. Win+Space stops switching layouts while FreeVoice runs;
+Ctrl+Shift still works for that.
+
 ## 3. Repository layout
 
 ```
@@ -73,18 +89,27 @@ freevoice/
 
 - **hotkey**: A Windows low-level keyboard hook (`WH_KEYBOARD_LL`, via the `windows` crate). We need key-*down* and
   key-*up* for push-to-talk, which generic global-shortcut plugins do badly. Modes: hold-to-talk (default,
-  `Ctrl+Win` or a user-chosen key) and toggle (double-tap to lock recording on, tap again to stop).
+  `Win+Space` or a user-chosen key; in hold mode, a quick tap (< 300 ms) records hands-free until the next press, a longer hold is push-to-talk) and
+  toggle (tap to start, tap to stop).
 - **audio**: `cpal` opens the chosen mic (default device, follows device changes). The callback only copies
   samples into a ring buffer. A worker thread converts to mono and resamples to 16 kHz with `rubato`.
-  Also emits a level meter (RMS, 20×/s) for the overlay.
+  Also emits a level meter (RMS of each 32 ms of audio, ~31×/s) for the overlay's voice wave.
 - **vad**: Silero VAD via sherpa-onnx. Trims leading/trailing silence (fewer hallucinated words) and cuts
   segments at pauses. A segment is also force-cut at 25 s.
 - **engine**: The `SttEngine` trait (below). `SherpaEngine` loads Parakeet or Whisper ONNX files. Models are
   loaded lazily on first use, kept warm, and unloaded after N minutes idle (setting) to keep RAM low.
   Hotwords from the dictionary are passed to the engine where the model supports them (transducer models do).
+  Hotwords = the user's "My words" (`Settings.vocabulary`, e.g. "ChatGPT", "Astra") + every dictionary `to`
+  (`Settings::hotwords()`), passed per decode in `EngineCtx::hotwords` (per-stream in sherpa-onnx, no reload
+  when the list changes). They need `modified_beam_search`, so the model loads with beam width 2 when the
+  user has any hotwords and with `greedy_search` (fastest) when not (`DecodeOptions::for_hotwords`).
 - **postprocess**: An ordered list of pure functions `fn(&str, &Ctx) -> String`, each tested on its own:
   1. `dictionary`: case-insensitive whole-word and phrase replacements ("cloud code" → "Claude Code",
-     "pee npm" → "pnpm"). User-editable.
+     "pee npm" → "pnpm"). User-editable. Matching ignores the spaces between words, so each of "My words"
+     is also an entry (word → word) that fixes case and splits ("chat GPT", "Chat G P T" → "ChatGPT").
+     Live typing types a few words at a time and never takes text back, so a match split across two
+     chunks can't be fixed after typing: `dictionary::open_tail` tells the typer which last words may
+     start a longer match, to hold them until the next words commit.
   2. `commands`: spoken commands: "new line", "new paragraph", "full stop", "comma", "question mark",
      "open quote / close quote", "bullet point". Can be turned off.
   3. `format`: capitalization after sentence ends, spacing around punctuation, optional "remove fillers"
@@ -97,8 +122,8 @@ freevoice/
   that block pasting. Optional "add trailing space".
 - **history**: Last 500 transcripts (raw text, final text, engine, timings, app name). Optional: keep the audio
   too, so a wrong transcript can be fixed and turned into a new benchmark sample with one click.
-- **UI** (React): a small always-on-top **overlay pill** near the bottom of the screen (shows recording + level
-  meter + "processing"), a **Settings** window (hotkey, mic, model, dictionary, cleanup, startup), and a
+- **UI** (React): a small always-on-top **overlay pill** near the bottom of the screen (a live voice wave
+  while recording, a shimmer while finishing, short text only for errors; no transcript text), a **Settings** window (hotkey, mic, model, dictionary, cleanup, startup), and a
   **History** window (copy, re-paste, edit and "learn this fix" → adds a dictionary entry).
 - **tray**: icon with Start/Stop, Settings, History, Quit. App runs in the tray, starts with Windows (option).
 
@@ -138,10 +163,13 @@ pub enum DictationState { Idle, Recording, Finishing, Error(String) }
 
 ### Tauri commands (UI → Rust)
 `get_settings`, `save_settings(settings)`, `list_mics`, `list_models`, `download_model(id)`,
-`get_history(limit, offset)`, `repaste(id)`, `learn_fix(id, corrected_text)`, `test_mic()`
+`get_history(limit, offset)`, `repaste(id)`, `learn_fix(id, corrected_text)`, `test_mic()`,
+`show_window(label)` (label = `settings` | `history`; added in T03 so the windows can open each other)
 
 ### Tauri events (Rust → UI)
-`state_changed { state }`, `mic_level { rms }`, `transcript_ready { id, text, ms_total }`,
+`state_changed { state }`, `mic_level { rms }`, `transcript_partial { final_text, partial_text }` (while
+recording: `final_text` = committed words not typed into the window yet, `partial_text` = words of the segment
+being spoken not committed yet; the overlay no longer shows them), `transcript_ready { id, text, ms_total }`,
 `model_download_progress { id, bytes, total }`, `error { message }`
 
 ## 6. Performance and size targets

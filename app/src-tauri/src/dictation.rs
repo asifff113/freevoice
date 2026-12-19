@@ -1,0 +1,2102 @@
+//! The dictation worker thread (T08/T09): mic → 16 kHz → Silero VAD → Parakeet, with live typing.
+//!
+//! While recording:
+//! - the segment still being spoken is re-decoded about every `PARTIAL_EVERY`. Parakeet is an offline
+//!   model, so words are typed with a stable-prefix commit (LocalAgreement-2): a word goes into the
+//!   focused window once two decodes in a row agree on it (the newest decode's last word always waits);
+//! - when the VAD hears a pause the segment is decoded once more and only the words not typed yet go in.
+//!
+//! Typed text is never taken back. On stop only the rest of the last segment is left to decode, so
+//! release → text stays fast however long you spoke.
+
+use std::ops::Range;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::audio::capture::{rms_dbfs, MicInput, TARGET_RATE};
+use crate::controller::DictationState;
+use crate::engine::models;
+use crate::engine::sherpa::{DecodeOptions, SherpaEngine};
+use crate::engine::{AudioClip, EngineCtx, SttEngine, Word};
+use crate::ipc::{events, AppState, ErrorEvent, MicLevel, StateChanged, TranscriptReady};
+use crate::vad::silero::Segmenter;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerCmd {
+    Start,
+    Stop,
+    Cancel,
+    /// Settings changed: reload the model next time if the model or threads changed.
+    Reconfigure,
+}
+
+/// Sent back to the controller when a recording ends without a Stop/Cancel from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerNote {
+    Ended,
+}
+
+/// Payload of `transcript_partial`.
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+pub struct TranscriptPartial {
+    /// Committed text not typed into the window yet (e.g. waiting for the hotkey to be let go).
+    pub final_text: String,
+    /// Words of the segment being spoken that are not committed yet; may still change.
+    pub partial_text: String,
+}
+
+const TICK: Duration = Duration::from_millis(30);
+const PARTIAL_EVERY: Duration = Duration::from_millis(250);
+/// One `mic_level` per this many samples of audio (32 ms), so the overlay wave moves smoothly.
+const LEVEL_EVERY: usize = 512;
+/// Audio kept from before the hotkey press while the mic is warm.
+const PRE_ROLL: usize = (TARGET_RATE as usize * 3) / 10;
+/// Extra audio around each VAD segment so word edges aren't clipped.
+const SEGMENT_PAD: usize = TARGET_RATE as usize / 4;
+/// Audio still captured after the key is released (the last syllable may still be in the device buffer).
+const POST_ROLL: Duration = Duration::from_millis(80);
+/// Default `LiveTuning::lookback_ms`: the window starts this long before the VAD reports speech.
+/// The VAD's own lag is ~0.3–0.6 s; a longer quiet lead-in also decodes better (bench WER 16.0%
+/// at 850 ms → 14.7% at 1500 ms, no extra lag).
+const LOOKBACK_MS: u32 = 1500;
+/// Decode time grows with the window (~45 ms per second of audio), so once the window of partial
+/// decodes is longer than this, its start moves up to a committed word (see `reanchor_point`).
+const WINDOW_MAX_MS: u32 = 5000;
+/// Committed audio kept at the start of the window after a move, so the model keeps some context.
+const CONTEXT_MS: u32 = 2000;
+/// When words touch, the window starts this much before the word it moves to.
+const CUT_MARGIN_MS: u32 = 60;
+/// Look this much further back for a pause between words to cut in.
+const PAUSE_SEARCH_MS: u32 = 600;
+/// A gap between words at least this long counts as a pause.
+const PAUSE_MS: u32 = 120;
+/// Default `LiveTuning::hold_ms`.
+const HOLD_MS: u32 = 0;
+/// Default `LiveTuning::first_ms`.
+const FIRST_MS: u32 = 0;
+/// Don't move the window by less than this.
+const MIN_ADVANCE_MS: u32 = 1000;
+const MAX_RECORDING: Duration = Duration::from_secs(10 * 60);
+/// Keep the mic open this long after a dictation so the next one starts instantly.
+const MIC_WARM_FOR: Duration = Duration::from_secs(60);
+
+pub fn spawn(app: AppHandle, rx: Receiver<WorkerCmd>, notes: Sender<WorkerNote>) {
+    let res = std::thread::Builder::new()
+        .name("dictation".into())
+        .spawn(move || Worker::new(app, notes).run(rx));
+    if let Err(e) = res {
+        tracing::error!("cannot start dictation thread: {e}");
+    }
+}
+
+struct Session {
+    audio: Vec<f32>,
+    /// Decoding and commit state; `live.text` is everything committed so far.
+    live: Live,
+    /// Bytes of `live.text` already typed into the user's window.
+    typed: usize,
+    last_partial: Instant,
+    started: Instant,
+    peak_db: f32,
+}
+
+struct Worker {
+    app: AppHandle,
+    notes: Sender<WorkerNote>,
+    engine: Option<SherpaEngine>,
+    /// (model, threads, hotwords on): beam search is only loaded when there are hotwords.
+    engine_key: (String, u32, bool),
+    /// "My words" for the engine, snapshot when a dictation starts.
+    hotwords: Vec<String>,
+    vad: Option<Segmenter>,
+    mic: Option<MicInput>,
+    mic_close_at: Option<Instant>,
+    pre_roll: Vec<f32>,
+    session: Option<Session>,
+    /// Audio not yet turned into a `mic_level` (fewer than `LEVEL_EVERY` samples).
+    level_buf: Vec<f32>,
+    last_used: Instant,
+    buf: Vec<f32>,
+}
+
+impl Worker {
+    fn new(app: AppHandle, notes: Sender<WorkerNote>) -> Self {
+        Self {
+            app,
+            notes,
+            engine: None,
+            engine_key: (String::new(), 0, false),
+            hotwords: Vec::new(),
+            vad: None,
+            mic: None,
+            mic_close_at: None,
+            pre_roll: Vec::with_capacity(PRE_ROLL * 2),
+            session: None,
+            level_buf: Vec::with_capacity(LEVEL_EVERY * 2),
+            last_used: Instant::now(),
+            buf: Vec::with_capacity(16_000),
+        }
+    }
+
+    fn run(mut self, rx: Receiver<WorkerCmd>) {
+        // Load the model in the background at startup, so the first dictation is fast.
+        if let Err(e) = self.ensure_engine() {
+            tracing::warn!("speech model not loaded at startup: {e:#}");
+        }
+        loop {
+            let busy = self.session.is_some() || self.mic.is_some();
+            let timeout = if busy { TICK } else { Duration::from_secs(5) };
+            match rx.recv_timeout(timeout) {
+                Ok(WorkerCmd::Start) => self.start(),
+                Ok(WorkerCmd::Stop) => self.finish(true),
+                Ok(WorkerCmd::Cancel) => self.finish(false),
+                Ok(WorkerCmd::Reconfigure) => {
+                    if self.session.is_none() {
+                        self.mic = None;
+                        if self.wanted_engine_key() != self.engine_key {
+                            self.engine = None;
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            self.tick();
+        }
+    }
+
+    fn settings(&self) -> crate::settings::Settings {
+        self.app.state::<AppState>().settings()
+    }
+
+    fn wanted_engine_key(&self) -> (String, u32, bool) {
+        let s = self.settings();
+        let hotwords = !s.hotwords().is_empty();
+        (s.model_id, s.threads, hotwords)
+    }
+
+    fn ensure_engine(&mut self) -> anyhow::Result<()> {
+        let key = self.wanted_engine_key();
+        if self.engine.as_ref().is_some_and(|e| e.is_loaded()) && key == self.engine_key {
+            return Ok(());
+        }
+        self.engine = None;
+        let mut engine = SherpaEngine::with_options(
+            &key.0,
+            models::model_dir(&key.0)?,
+            key.1,
+            DecodeOptions::for_hotwords(key.2),
+        );
+        engine.load()?;
+        self.engine = Some(engine);
+        self.engine_key = key;
+        if self.vad.is_none() {
+            self.vad = Some(Segmenter::new(&models::vad_path()?)?);
+        }
+        Ok(())
+    }
+
+    fn emit<S: Serialize + Clone>(&self, event: &str, payload: S) {
+        if let Err(e) = self.app.emit(event, payload) {
+            tracing::warn!("cannot emit {event}: {e}");
+        }
+    }
+
+    fn set_state(&self, state: DictationState) {
+        crate::hotkey::ll_hook::RECORDING.store(
+            state == DictationState::Recording,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.emit(events::STATE_CHANGED, StateChanged { state });
+    }
+
+    fn fail(&mut self, msg: String) {
+        tracing::error!("dictation failed: {msg}");
+        self.session = None;
+        self.set_state(DictationState::Error(msg.clone()));
+        self.emit(events::ERROR, ErrorEvent { message: msg });
+        let _ = self.notes.send(WorkerNote::Ended);
+        // Leave the error on screen for a moment.
+        let app = self.app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            crate::overlay::hide(&app);
+        });
+    }
+
+    fn start(&mut self) {
+        if self.session.is_some() {
+            return;
+        }
+        crate::overlay::show(&self.app);
+        self.set_state(DictationState::Recording);
+        self.emit(events::TRANSCRIPT_PARTIAL, TranscriptPartial::default());
+
+        let settings = self.settings();
+        self.hotwords = settings.hotwords();
+        if self.mic.as_ref().is_some_and(|m| m.has_failed()) {
+            self.mic = None;
+        }
+        if self.mic.is_none() {
+            self.pre_roll.clear();
+            match MicInput::open(settings.mic_id.as_deref()) {
+                Ok(m) => self.mic = Some(m),
+                Err(e) => return self.fail(format!("Microphone: {e:#}")),
+            }
+        }
+        self.mic_close_at = None;
+        let mut audio = Vec::with_capacity(TARGET_RATE as usize * 60);
+        audio.extend_from_slice(&self.pre_roll);
+        self.pre_roll.clear();
+        self.level_buf.clear();
+        self.session = Some(Session {
+            audio,
+            live: Live::default(),
+            typed: 0,
+            last_partial: Instant::now(),
+            started: Instant::now(),
+            peak_db: -100.0,
+        });
+        // Loading can take a second the first time; audio keeps buffering in the mic ring meanwhile.
+        if let Err(e) = self.ensure_engine() {
+            return self.fail(format!("{e:#}"));
+        }
+        if let (Some(vad), Some(s)) = (&self.vad, &self.session) {
+            vad.reset();
+            vad.accept(&s.audio);
+        }
+        tracing::info!("recording started");
+    }
+
+    fn tick(&mut self) {
+        let Some(mic) = self.mic.as_mut() else {
+            self.maybe_unload();
+            return;
+        };
+        self.buf.clear();
+        mic.read_16k(&mut self.buf);
+        let mic_failed = mic.has_failed();
+
+        if self.session.is_none() {
+            // Warm mic between dictations: keep only the pre-roll.
+            self.pre_roll.extend_from_slice(&self.buf);
+            if self.pre_roll.len() > PRE_ROLL {
+                let cut = self.pre_roll.len() - PRE_ROLL;
+                self.pre_roll.drain(..cut);
+            }
+            if mic_failed || self.mic_close_at.is_some_and(|t| Instant::now() >= t) {
+                self.mic = None;
+                self.pre_roll.clear();
+                tracing::debug!("microphone closed");
+            }
+            return;
+        }
+        if mic_failed {
+            return self.fail("The microphone stopped (unplugged?)".into());
+        }
+
+        let level = rms_dbfs(&self.buf);
+        if let (Some(vad), Some(s)) = (&self.vad, self.session.as_mut()) {
+            s.audio.extend_from_slice(&self.buf);
+            s.peak_db = s.peak_db.max(level);
+            vad.accept(&self.buf);
+        }
+        // Levels are cut by audio time, not wall time: after a slow decode several come at once and
+        // the overlay queues them, so the wave keeps an even pace.
+        self.level_buf.extend_from_slice(&self.buf);
+        let (blocks, _) = self.level_buf.as_chunks::<LEVEL_EVERY>();
+        let rms: Vec<f32> = blocks.iter().map(|b| rms_dbfs(b)).collect();
+        self.level_buf.drain(..rms.len() * LEVEL_EVERY);
+        for rms in rms {
+            self.emit(events::MIC_LEVEL, MicLevel { rms });
+        }
+
+        let mut changed = self.decode_finished_segments();
+        let speaking = self.vad.as_ref().is_some_and(|v| v.speaking());
+        if speaking {
+            if let Some(s) = self.session.as_mut() {
+                s.live.speech(s.audio.len());
+            }
+        }
+        let due = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.last_partial.elapsed() >= PARTIAL_EVERY);
+        if due && speaking {
+            changed |= self.decode_partial();
+        }
+        // Live typing: committed words go into the focused window as soon as no keys are held
+        // (hands-free mode). While the hotkey is held they wait, and go in when it's released.
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.typed < s.live.text.len())
+        {
+            match self.type_pending(false) {
+                Ok(true) => changed = true,
+                Ok(false) => {}
+                Err(e) => return self.fail(format!("Could not type into the window: {e:#}")),
+            }
+        }
+        if changed {
+            self.emit_partial();
+        }
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.started.elapsed() >= MAX_RECORDING)
+        {
+            tracing::info!("recording hit the 10 minute limit");
+            let _ = self.notes.send(WorkerNote::Ended);
+            self.finish(true);
+        }
+    }
+
+    /// Decode segments the VAD has closed and commit their words not typed yet. Returns true if
+    /// anything changed.
+    fn decode_finished_segments(&mut self) -> bool {
+        let Some(vad) = &self.vad else { return false };
+        let segments = vad.pop_finished();
+        if segments.is_empty() {
+            return false;
+        }
+        let (engine, hotwords) = (&self.engine, &self.hotwords);
+        if let Some(s) = self.session.as_mut() {
+            for seg in segments {
+                s.live
+                    .segment_end(&s.audio, seg.start, seg.samples.len(), |w| {
+                        decode_with(engine, hotwords, w)
+                    });
+            }
+        }
+        true
+    }
+
+    /// Re-decode the speech so far and commit the words that became stable.
+    fn decode_partial(&mut self) -> bool {
+        let (engine, hotwords) = (&self.engine, &self.hotwords);
+        let Some(s) = self.session.as_mut() else {
+            return false;
+        };
+        // Partials start every PARTIAL_EVERY (not PARTIAL_EVERY after the last one ended); the
+        // worker still waits a tick between decodes, so commands and the mic keep being served.
+        s.last_partial = Instant::now();
+        s.live
+            .partial(&s.audio, |w| decode_with(engine, hotwords, w))
+    }
+
+    fn emit_partial(&self) {
+        if let Some(s) = &self.session {
+            self.emit(
+                events::TRANSCRIPT_PARTIAL,
+                TranscriptPartial {
+                    final_text: s.live.text[s.typed..].trim().to_string(),
+                    partial_text: s.live.preview(),
+                },
+            );
+        }
+    }
+
+    fn finish(&mut self, insert: bool) {
+        if self.session.is_none() {
+            return;
+        }
+        let released = Instant::now();
+        if !insert {
+            self.session = None;
+            if let Some(v) = &self.vad {
+                v.reset();
+            }
+            self.end_session_ui();
+            tracing::info!("recording cancelled");
+            return;
+        }
+        self.set_state(DictationState::Finishing);
+        std::thread::sleep(POST_ROLL);
+        if let (Some(mic), Some(vad), Some(s)) =
+            (self.mic.as_mut(), &self.vad, self.session.as_mut())
+        {
+            self.buf.clear();
+            mic.read_16k(&mut self.buf);
+            s.audio.extend_from_slice(&self.buf);
+            vad.accept(&self.buf);
+            vad.flush();
+        }
+        self.decode_finished_segments();
+        let (engine, hotwords) = (&self.engine, &self.hotwords);
+        if let Some(s) = self.session.as_mut() {
+            // Speech the VAD never confirmed (very short words): decode what's left if it wasn't
+            // silence.
+            let done = s.live.done_until();
+            let rest = s.audio.len().saturating_sub(done);
+            if s.live.text.is_empty() && s.peak_db > -45.0 && rest > TARGET_RATE as usize / 4 {
+                s.live
+                    .segment_end(&s.audio, done, rest, |w| decode_with(engine, hotwords, w));
+            }
+            s.live.end();
+        }
+        crate::overlay::hide(&self.app);
+        let decode_ms = released.elapsed().as_millis() as u32;
+        let typed = self.type_pending(true);
+        let Some(s) = self.session.take() else { return };
+        if let Some(v) = &self.vad {
+            v.reset();
+        }
+        if let Err(e) = typed {
+            self.end_session_ui();
+            return self.fail(format!("Could not type into the window: {e:#}"));
+        }
+        let text = s.live.text;
+        let total_ms = released.elapsed().as_millis() as u32;
+        tracing::info!(
+            audio_s = s.audio.len() as f32 / TARGET_RATE as f32,
+            chars = text.len(),
+            decode_ms,
+            total_ms,
+            "dictation done"
+        );
+        self.emit(
+            events::TRANSCRIPT_READY,
+            TranscriptReady {
+                id: 0,
+                text,
+                ms_total: total_ms,
+            },
+        );
+        self.end_session_ui();
+    }
+
+    /// Type committed words that aren't in the window yet. Returns Ok(true) if something was typed.
+    /// `at_end`: the recording is over, so wait for the hotkey to be let go and add the trailing space.
+    fn type_pending(&mut self, at_end: bool) -> anyhow::Result<bool> {
+        let settings = self.settings();
+        let Some(s) = self.session.as_ref() else {
+            return Ok(false);
+        };
+        // Post-processing runs per typed chunk, which is often mid-sentence (see T10 Questions).
+        // Typed text is never taken back, so while talking, trailing words that may start a
+        // longer dictionary entry (" Chat" when "GPT" may come next) wait for the next words.
+        let ctx = settings.post_ctx();
+        let pending = &s.live.text[s.typed..];
+        let cut = if at_end {
+            pending.len()
+        } else {
+            crate::postprocess::dictionary::open_tail(pending, &ctx.dictionary)
+        };
+        let text = crate::postprocess::run_pipeline(&pending[..cut], &ctx);
+        let chunk = live_chunk(&text, s.typed > 0, at_end && settings.add_trailing_space);
+        if chunk.is_empty() {
+            return Ok(false);
+        }
+        if at_end {
+            // Once words went in as key events, the rest goes the same way: a Ctrl+V paste after
+            // typed keys was seen landing at the start of the line in Notepad.
+            let mode = if s.typed > 0 {
+                crate::output::inserter::InsertMode::Type
+            } else {
+                settings.insert_mode
+            };
+            crate::output::inserter::insert_text(&chunk, mode)?;
+        } else {
+            if crate::winkeys::keys_held() {
+                return Ok(false);
+            }
+            // Live chunks are a few words every few hundred ms: type them as key events. Paste
+            // would swap the clipboard each time and wait 250 ms for the app to read it.
+            crate::output::inserter::insert_now(&chunk, crate::output::inserter::InsertMode::Type)?;
+        }
+        tracing::debug!(text = %chunk, "typed");
+        if let Some(s) = self.session.as_mut() {
+            s.typed += cut;
+        }
+        Ok(true)
+    }
+
+    fn end_session_ui(&mut self) {
+        crate::overlay::hide(&self.app);
+        self.set_state(DictationState::Idle);
+        self.last_used = Instant::now();
+        let warm = self.settings().keep_mic_warm;
+        if warm {
+            self.mic_close_at = Some(Instant::now() + MIC_WARM_FOR);
+        } else {
+            self.mic = None;
+        }
+    }
+
+    fn maybe_unload(&mut self) {
+        let minutes = self.settings().unload_after_minutes;
+        if minutes == 0 || self.engine.is_none() {
+            return;
+        }
+        if self.last_used.elapsed() >= Duration::from_secs(minutes as u64 * 60) {
+            if let Some(mut e) = self.engine.take() {
+                e.unload();
+            }
+        }
+    }
+}
+
+/// The audio range to decode for a VAD segment: padded on both sides, never overlapping audio that
+/// was already decoded, never past the end.
+pub fn segment_range(
+    start: usize,
+    len: usize,
+    done_until: usize,
+    audio_len: usize,
+    pad: usize,
+) -> Range<usize> {
+    let from = start.saturating_sub(pad).max(done_until).min(audio_len);
+    let to = (start + len + pad).min(audio_len).max(from);
+    from..to
+}
+
+/// What to type for the next live chunk: `pending` is the untyped end of the committed text (it
+/// already has its leading space), plus a trailing space at the end of the dictation when that
+/// setting is on and anything was typed.
+pub fn live_chunk(pending: &str, typed_before: bool, trailing_space: bool) -> String {
+    let mut out = if pending.trim().is_empty() {
+        String::new()
+    } else {
+        pending.to_string()
+    };
+    if trailing_space && (typed_before || !out.is_empty()) {
+        out.push(' ');
+    }
+    out
+}
+
+/// Append words to the committed text, single spaces between them.
+pub fn append_words(text: &mut String, words: &[String]) {
+    for w in words.iter().map(|w| w.trim()).filter(|w| !w.is_empty()) {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(w);
+    }
+}
+
+/// A word reduced for comparing decodes: lowercase, punctuation stripped.
+fn norm_word(w: &str) -> String {
+    w.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Sentence punctuation at the end of a word ("GPT." → ".").
+fn trailing_punct(w: &str) -> &str {
+    let t = w.trim_end_matches(['.', ',', '?', '!', ';', ':']);
+    &w[t.len()..]
+}
+
+/// Where the already-committed words end in a new decode: `words[..j]` lines up with
+/// `committed`, compared letter by letter (lowercase, no punctuation, no spaces), so "chat GPT"
+/// lines up with "ChatGPT". When the committed text ends inside word `j - 1` (typed "trade", the
+/// decode now says "trade-offs."), the rest of that word is returned too ("-offs."). Ties prefer
+/// word boundaries, then the cut nearest the committed length. Plain word counting would type a
+/// word twice, or lose one, when a decode gains, drops or merges words.
+pub fn align(committed: &[String], words: &[&str]) -> (usize, String) {
+    if committed.is_empty() {
+        return (0, String::new());
+    }
+    let c: Vec<char> = committed.iter().flat_map(|w| key_word(w)).collect();
+    let mut wc: Vec<char> = Vec::new();
+    let mut bounds = vec![0];
+    for w in words {
+        wc.extend(key_word(w));
+        bounds.push(wc.len());
+    }
+    // row[x] = edit distance between c[..i] and wc[..x], row by row over i.
+    let mut row: Vec<usize> = (0..=wc.len()).collect();
+    for (i, ci) in c.iter().enumerate() {
+        let mut next = Vec::with_capacity(wc.len() + 1);
+        next.push(i + 1);
+        for (x, wx) in wc.iter().enumerate() {
+            let sub = row[x] + usize::from(ci != wx);
+            next.push(sub.min(row[x + 1] + 1).min(next[x] + 1));
+        }
+        row = next;
+    }
+    let inside = |x: usize| !bounds.contains(&x);
+    // A cut inside a word only counts when the last committed word is exactly how that word
+    // starts ("chat" → "ChatGPT"); otherwise a different word would get a made-up ending
+    // ("two" → "today's" must not give "twoday's").
+    let last: Vec<char> = committed.last().map(|w| key_word(w)).unwrap_or_default();
+    let grows = |x: usize| {
+        let t = bounds.partition_point(|&b| b < x) - 1;
+        let start = bounds[t];
+        !last.is_empty() && x - start == last.len() && wc[start..x] == last[..]
+    };
+    let x = (0..=wc.len())
+        .filter(|&x| !inside(x) || grows(x))
+        .min_by_key(|&x| (row[x], inside(x), x.abs_diff(c.len())))
+        .unwrap_or(0);
+    if inside(x) {
+        let t = bounds.partition_point(|&b| b < x) - 1;
+        return (t + 1, after_letters(words[t], x - bounds[t]).to_string());
+    }
+    let j = (0..bounds.len())
+        .filter(|&j| bounds[j] == x)
+        .min_by_key(|&j| j.abs_diff(committed.len()))
+        .unwrap_or(0);
+    (j, String::new())
+}
+
+/// Where the already-committed words end in a new decode (see `align`).
+pub fn committed_end(committed: &[String], words: &[&str]) -> usize {
+    align(committed, words).0
+}
+
+/// The part of `word` after its first `letters` letters/digits ("trade-offs.", 5 → "-offs.").
+fn after_letters(word: &str, letters: usize) -> &str {
+    if letters == 0 {
+        return word;
+    }
+    key_letters(word)
+        .get(letters - 1)
+        .map_or("", |&(end, _)| &word[end..])
+}
+
+/// The letters `align` compares, each with the byte offset where its source char ends:
+/// lowercase letters and digits spelled out, with a decimal point as "point", so "5.5" and
+/// "five point five" line up (the model writes numbers either way, even in two decodes of the
+/// same audio).
+fn key_letters(w: &str) -> Vec<(usize, char)> {
+    const DIGITS: [&str; 10] = [
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    ];
+    let chars: Vec<(usize, char)> = w.char_indices().collect();
+    let mut out = Vec::new();
+    for (k, &(i, ch)) in chars.iter().enumerate() {
+        let end = i + ch.len_utf8();
+        if let Some(d) = ch.to_digit(10) {
+            out.extend(DIGITS[d as usize].chars().map(|c| (end, c)));
+        } else if ch.is_alphanumeric() {
+            out.extend(ch.to_lowercase().map(|c| (end, c)));
+        } else if ch == '.'
+            && k > 0
+            && chars[k - 1].1.is_ascii_digit()
+            && chars.get(k + 1).is_some_and(|c| c.1.is_ascii_digit())
+        {
+            out.extend("point".chars().map(|c| (end, c)));
+        }
+    }
+    out
+}
+
+fn key_word(w: &str) -> Vec<char> {
+    key_letters(w).into_iter().map(|(_, c)| c).collect()
+}
+
+/// Words that just became stable.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Stable {
+    /// The rest of the last committed word, when the decodes now spell it longer ("GPT" after a
+    /// typed "chat" that became "ChatGPT"). Typed without a space.
+    pub suffix: String,
+    pub words: Vec<String>,
+}
+
+/// LocalAgreement-2: the words of `newest` that are now stable and not committed yet. A word is
+/// stable when the last two decodes agree on it (compared lowercase without punctuation) as part
+/// of their common prefix after the committed words; the newest decode's last word is always held
+/// back, it is often cut off. The spelling and punctuation come from `newest`.
+pub fn stable_new_words(prev: &str, newest: &str, committed: &[String]) -> Stable {
+    let p: Vec<&str> = prev.split_whitespace().collect();
+    let n: Vec<&str> = newest.split_whitespace().collect();
+    let ((pf, _), (nf, suffix)) = (align(committed, &p), align(committed, &n));
+    stable_after(&p, pf, &n, nf, suffix)
+}
+
+/// `stable_new_words` once the committed words are known to end at `pf` in the previous decode
+/// `p` and at `nf` (plus `suffix`) in the newest `n`.
+fn stable_after(p: &[&str], pf: usize, n: &[&str], nf: usize, suffix: String) -> Stable {
+    if !suffix.is_empty() {
+        // The last committed word grew: both decodes must agree on the longer word, and it must
+        // not be the newest decode's last word.
+        let agreed = pf > 0 && norm_word(p[pf - 1]) == norm_word(n[nf - 1]);
+        if !agreed || nf >= n.len() {
+            return Stable::default();
+        }
+    }
+    let common = p[pf..]
+        .iter()
+        .zip(&n[nf..])
+        .take(n.len().saturating_sub(nf + 1))
+        .take_while(|(a, b)| norm_word(a) == norm_word(b))
+        .count();
+    Stable {
+        suffix,
+        words: n[nf..nf + common].iter().map(|w| w.to_string()).collect(),
+    }
+}
+
+/// Where context should start so that words `k..count` give at least `CONTEXT_MS` before the end
+/// of word `count - 1`: `(k, cut_ms)`, cutting in a pause between words when there is one nearby.
+/// `(0, 0)` (everything) when the words are shorter than that.
+fn context_start(words: &[Word], count: usize) -> (usize, u32) {
+    let Some(last) = count.checked_sub(1).and_then(|i| words.get(i)) else {
+        return (0, 0);
+    };
+    let target = last.end_ms.saturating_sub(CONTEXT_MS);
+    let Some(first) = (1..count).rev().find(|&k| words[k].start_ms <= target) else {
+        return (0, 0);
+    };
+    let gap = |k: usize| words[k].start_ms.saturating_sub(words[k - 1].end_ms);
+    let k = (1..=first)
+        .rev()
+        .take_while(|&k| words[k].start_ms + PAUSE_SEARCH_MS >= words[first].start_ms)
+        .find(|&k| gap(k) >= PAUSE_MS)
+        .unwrap_or(first);
+    let (start, prev_end) = (words[k].start_ms, words[k - 1].end_ms);
+    let cut_ms = if prev_end < start {
+        prev_end + (start - prev_end) / 2
+    } else {
+        start.saturating_sub(CUT_MARGIN_MS)
+    };
+    (k, cut_ms)
+}
+
+/// Where to move the start of a long partial window: `Some((k, cut_ms))` means restart it
+/// `cut_ms` into the current window, just before word `k`, keeping committed words `k..` as about
+/// `CONTEXT_MS` of context (see `context_start`). `words` are the newest decode's words with
+/// times, the first `committed` of them already committed. None if the window is short or can't
+/// move far enough.
+pub fn reanchor_point(words: &[Word], committed: usize, window_ms: u32) -> Option<(usize, u32)> {
+    if window_ms <= WINDOW_MAX_MS || committed < 2 {
+        return None;
+    }
+    let (k, cut_ms) = context_start(words, committed.min(words.len()));
+    (cut_ms >= MIN_ADVANCE_MS).then_some((k, cut_ms))
+}
+
+/// Words that just became committed.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Commit {
+    /// Typed right after the last committed word, without a space (see `Stable::suffix`).
+    pub suffix: String,
+    pub words: Vec<String>,
+    /// How the newest and the previous decode spell the already-committed word just before the
+    /// new words: they say whether held-back punctuation after that word belongs there.
+    pub before: Option<String>,
+    pub before_prev: Option<String>,
+}
+
+/// Commit state of the decode window: which of its words are committed, and the last decode.
+#[derive(Debug, Default)]
+pub struct SegmentCommitter {
+    /// The last partial decode, and its word times (empty when it had none).
+    newest: String,
+    newest_words: Vec<Word>,
+    /// Words of the window already committed (typed, waiting to be typed, or context).
+    committed: Vec<String>,
+    /// Where in the window the last committed word ends, when the decodes had word times.
+    committed_ms: Option<u32>,
+}
+
+/// Letter alignment is trusted when its cut is this close to where the committed text ends
+/// in time. Word times move ~0.1–0.2 s between decodes; one repeated phrase is 1.5 s or more.
+const CUT_TOLERANCE_MS: u32 = 500;
+
+/// Where the cut before word `j` is in time: the end of word `j - 1`.
+fn boundary_ms(words: &[Word], j: usize) -> u32 {
+    j.checked_sub(1).map_or(0, |i| words[i].end_ms)
+}
+
+/// The cut whose time is nearest `ms`.
+fn time_cut(words: &[Word], ms: u32) -> usize {
+    (0..=words.len())
+        .min_by_key(|&j| boundary_ms(words, j).abs_diff(ms))
+        .unwrap_or(0)
+}
+
+impl SegmentCommitter {
+    /// Where the committed words end in the decode `n` (see `align`). With word times, the cut
+    /// must also agree (within `CUT_TOLERANCE_MS`) with the time the committed text ends: the model
+    /// sometimes drops or garbles the context words at the start of a window, and in repeated
+    /// phrases ("I said Opus 5.5. I said Opus 5.5.") letters alone can then line up a whole
+    /// phrase off, typing it twice or losing it.
+    fn cut(&self, n: &[&str], words: &[Word]) -> (usize, String) {
+        let (j, suffix) = align(&self.committed, n);
+        match self.committed_ms {
+            Some(ms) if !self.committed.is_empty() && words.len() == n.len() => {
+                if boundary_ms(words, j).abs_diff(ms) <= CUT_TOLERANCE_MS {
+                    return (j, suffix);
+                }
+                let jt = time_cut(words, ms);
+                tracing::debug!(letters = j, time = jt, "commit cut by time");
+                #[cfg(test)]
+                if std::env::var("FV_TRACE").is_ok() {
+                    println!("        cut by time: letters {j}, time {jt} ({ms} ms) in {n:?}");
+                }
+                (jt, String::new())
+            }
+            _ => (j, suffix),
+        }
+    }
+
+    /// A new partial decode of the window (`window_ms` long; `words` with times, may be empty).
+    /// Returns the words that just became stable and, when the window got too long, how far into
+    /// it the next window should start (the commit state is moved there too).
+    pub fn partial(
+        &mut self,
+        newest: &str,
+        words: &[Word],
+        window_ms: u32,
+        hold_ms: u32,
+    ) -> (Commit, Option<u32>) {
+        let n: Vec<&str> = newest.split_whitespace().collect();
+        let p: Vec<&str> = self.newest.split_whitespace().collect();
+        let timed = words.len() == n.len();
+        let mut commit = self.before_words(&n, words);
+        let (nf, suffix) = self.cut(&n, words);
+        let (pf, _) = self.cut(&p, &self.newest_words);
+        let mut stable = stable_after(&p, pf, &n, nf, suffix);
+        if timed {
+            // Only words the model has heard at least `hold_ms` of audio after: early decodes of
+            // a word that is still being said (or of the very first words) are often wrong.
+            let heard = |i: usize| words[i].end_ms + hold_ms <= window_ms;
+            if !stable.suffix.is_empty() && !heard(nf - 1) {
+                stable = Stable::default();
+            }
+            let ok = (0..stable.words.len())
+                .take_while(|&i| heard(nf + i))
+                .count();
+            stable.words.truncate(ok);
+        }
+        if !stable.suffix.is_empty() {
+            if let Some(last) = self.committed.last_mut() {
+                *last = n[nf - 1].to_string();
+            }
+        }
+        let end = nf + stable.words.len();
+        if !stable.suffix.is_empty() || !stable.words.is_empty() {
+            self.committed_ms = timed.then(|| words[end - 1].end_ms);
+        }
+        self.committed.extend(stable.words.iter().cloned());
+        self.newest = newest.to_string();
+        self.newest_words = if timed { words.to_vec() } else { Vec::new() };
+        commit.suffix = stable.suffix;
+        commit.words = stable.words;
+        if !timed {
+            return (commit, None);
+        }
+        let Some((k, cut_ms)) = reanchor_point(words, end, window_ms) else {
+            return (commit, None);
+        };
+        // From now on only the context words count as committed, and the last decode is seen
+        // from the new start, so the next decode compares like with like.
+        self.keep_from(&n[k..end], &n[k..], &words[k..], cut_ms);
+        (commit, Some(cut_ms))
+    }
+
+    /// The window's final decode (the VAD heard a pause). Returns the words not committed yet
+    /// (never takes any back) and where in the window the context for the next speech starts
+    /// (None: keep no context, e.g. no word times).
+    pub fn finish(&mut self, final_text: &str, words: &[Word]) -> (Commit, Option<u32>) {
+        let n: Vec<&str> = final_text.split_whitespace().collect();
+        let mut commit = self.before_words(&n, words);
+        let (from, suffix) = self.cut(&n, words);
+        commit.suffix = suffix;
+        commit.words = n[from..].iter().map(|w| w.to_string()).collect();
+        if n.is_empty() || words.len() != n.len() {
+            *self = Self::default();
+            return (commit, None);
+        }
+        let (k, cut_ms) = context_start(words, n.len());
+        self.keep_from(&n[k..], &n[k..], &words[k..], cut_ms);
+        (commit, Some(cut_ms))
+    }
+
+    /// How `n` and the previous decode spell the last committed word.
+    fn before_words(&self, n: &[&str], words: &[Word]) -> Commit {
+        let p: Vec<&str> = self.newest.split_whitespace().collect();
+        let at = |ws: &[&str], times: &[Word]| {
+            self.cut(ws, times)
+                .0
+                .checked_sub(1)
+                .map(|i| ws[i].to_string())
+        };
+        Commit {
+            before: at(n, words),
+            before_prev: at(&p, &self.newest_words),
+            ..Commit::default()
+        }
+    }
+
+    /// The window now starts `cut_ms` later: `committed` (the context words) and `newest` are
+    /// what is left of the window's words, `times` their times before the cut.
+    fn keep_from(&mut self, committed: &[&str], newest: &[&str], times: &[Word], cut_ms: u32) {
+        self.committed = committed.iter().map(|w| w.to_string()).collect();
+        self.newest = newest.join(" ");
+        self.newest_words = times
+            .iter()
+            .map(|w| Word {
+                start_ms: w.start_ms.saturating_sub(cut_ms),
+                end_ms: w.end_ms.saturating_sub(cut_ms),
+                ..w.clone()
+            })
+            .collect();
+        self.committed_ms = committed
+            .len()
+            .checked_sub(1)
+            .and_then(|i| self.newest_words.get(i))
+            .map(|w| w.end_ms);
+    }
+
+    /// The newest decode's words that are not committed yet.
+    pub fn preview(&self) -> String {
+        let words: Vec<&str> = self.newest.split_whitespace().collect();
+        let from = self.cut(&words, &self.newest_words).0;
+        words.get(from..).map(|ws| ws.join(" ")).unwrap_or_default()
+    }
+}
+
+const SAMPLES_PER_MS: usize = TARGET_RATE as usize / 1000;
+
+/// Knobs of the live commit, measured on the bench set (see T09 Done notes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveTuning {
+    /// A word is typed only once the window has at least this much audio after its end.
+    pub hold_ms: u32,
+    /// Nothing is typed until the window holds this much audio when there is no context yet
+    /// (the start of a dictation): decodes of the first second agree on wrong guesses too often
+    /// ("Write a regular expression" → "Right, a regular speech on").
+    pub first_ms: u32,
+    /// The window starts this long before the moment the VAD reports speech.
+    pub lookback_ms: u32,
+}
+
+impl Default for LiveTuning {
+    fn default() -> Self {
+        Self {
+            hold_ms: HOLD_MS,
+            first_ms: FIRST_MS,
+            lookback_ms: LOOKBACK_MS,
+        }
+    }
+}
+
+/// Turns a growing recording into committed text, given a decoder. Everything except the mic,
+/// the VAD and typing; the worker and the real-audio test both drive it.
+///
+/// The decode window is `ctx` (the last ~2 s of the speech before, kept across pauses so the
+/// model knows how the sentence started) followed by the speech since `live_from`. Without that
+/// context every pause looked like the end of a sentence: a full stop, a capital letter, and
+/// names spoken across a pause split up.
+#[derive(Debug, Default)]
+pub struct Live {
+    pub tuning: LiveTuning,
+    /// Every committed word so far, single spaces between them. Only ever grows.
+    pub text: String,
+    /// Punctuation the last window ended with, held back until the next words show whether the
+    /// sentence really ended there (a pause is often just a breath).
+    pending_punct: String,
+    /// Audio decoded before the live part as context.
+    ctx: Vec<f32>,
+    /// Where the live part of the window starts in the recording; None until speech is heard.
+    live_from: Option<usize>,
+    /// The recording before this index belongs to segments the VAD has closed.
+    done_until: usize,
+    seg: SegmentCommitter,
+}
+
+impl Live {
+    pub fn done_until(&self) -> usize {
+        self.done_until
+    }
+
+    /// Words being decoded that are not committed yet.
+    pub fn preview(&self) -> String {
+        self.seg.preview()
+    }
+
+    /// The VAD hears speech; the recording is `audio_len` long.
+    pub fn speech(&mut self, audio_len: usize) {
+        if self.live_from.is_none() {
+            let from = audio_len.saturating_sub(self.tuning.lookback_ms as usize * SAMPLES_PER_MS);
+            self.live_from = Some(from.max(self.done_until));
+        }
+    }
+
+    fn window(&self, audio: &[f32], from: usize, to: usize) -> Vec<f32> {
+        let mut w = Vec::with_capacity(self.ctx.len() + to.saturating_sub(from));
+        w.extend_from_slice(&self.ctx);
+        w.extend_from_slice(&audio[from.min(to)..to]);
+        w
+    }
+
+    /// Re-decode the window and commit the words that became stable. Returns true if the text or
+    /// the preview changed.
+    pub fn partial(
+        &mut self,
+        audio: &[f32],
+        decode: impl FnOnce(&[f32]) -> (String, Vec<Word>),
+    ) -> bool {
+        let Some(from) = self.live_from else {
+            return false;
+        };
+        if audio.len() <= from + TARGET_RATE as usize / 4 {
+            return false;
+        }
+        let win = self.window(audio, from, audio.len());
+        let (text, words) = decode(&win);
+        let before = self.seg.preview();
+        let window_ms = (win.len() / SAMPLES_PER_MS) as u32;
+        let hold_ms = if self.ctx.is_empty() && window_ms < self.tuning.first_ms {
+            u32::MAX / 2 // decode for the preview and the next comparison, type nothing yet
+        } else {
+            self.tuning.hold_ms
+        };
+        let (commit, cut) = self.seg.partial(&text, &words, window_ms, hold_ms);
+        if let Some(cut_ms) = cut {
+            let cut = cut_ms as usize * SAMPLES_PER_MS;
+            if cut <= self.ctx.len() {
+                self.ctx.drain(..cut);
+            } else {
+                self.live_from = Some(from + cut - self.ctx.len());
+                self.ctx.clear();
+            }
+        }
+        let changed = !commit.words.is_empty() || self.seg.preview() != before;
+        self.apply(commit, false);
+        changed
+    }
+
+    /// The VAD closed a segment (`start`, `len` in the recording): decode it once more with its
+    /// context, commit the words not typed yet, and keep the end of it as context.
+    pub fn segment_end(
+        &mut self,
+        audio: &[f32],
+        start: usize,
+        len: usize,
+        decode: impl FnOnce(&[f32]) -> (String, Vec<Word>),
+    ) {
+        let range = segment_range(start, len, self.done_until, audio.len(), SEGMENT_PAD);
+        let from = self
+            .live_from
+            .take()
+            .unwrap_or(range.start)
+            .max(self.done_until)
+            .min(range.end);
+        if from >= range.end {
+            return;
+        }
+        let win = self.window(audio, from, range.end);
+        let (text, words) = decode(&win);
+        let (commit, ctx_from) = self.seg.finish(&text, &words);
+        self.apply(commit, true);
+        self.ctx = ctx_from
+            .map(|ms| win[(ms as usize * SAMPLES_PER_MS).min(win.len())..].to_vec())
+            .unwrap_or_default();
+        self.done_until = self.done_until.max(range.end);
+    }
+
+    /// The recording is over: held-back punctuation goes in after all.
+    pub fn end(&mut self) {
+        let p = std::mem::take(&mut self.pending_punct);
+        if !self.text.is_empty() {
+            self.text.push_str(&p);
+        }
+    }
+
+    fn apply(&mut self, commit: Commit, window_end: bool) {
+        let Commit {
+            mut suffix,
+            mut words,
+            before,
+            before_prev,
+        } = commit;
+        // A decode of a breath or a click can be just "." – never start the text with that.
+        if self.text.is_empty() && suffix.is_empty() {
+            words.retain(|w| w.chars().any(char::is_alphanumeric));
+        }
+        if suffix.is_empty() && words.is_empty() {
+            return;
+        }
+        let held = std::mem::take(&mut self.pending_punct);
+        // A held-back mark stays unless both recent decodes leave it out (punctuation flickers
+        // between decodes); if the word went on ("chat" → "ChatGPT") it was not an end at all.
+        if !held.is_empty() && suffix.is_empty() {
+            let p = match (before.as_deref(), before_prev.as_deref()) {
+                (None, None) => held.as_str(),
+                (a, b) => [a, b]
+                    .into_iter()
+                    .flatten()
+                    .map(trailing_punct)
+                    .find(|p| !p.is_empty())
+                    .unwrap_or(""),
+            };
+            if !self.text.is_empty() {
+                self.text.push_str(p);
+            }
+        }
+        // A new sentence starts with a capital, whichever decode the full stop came from.
+        if suffix.is_empty() && self.text.ends_with(['.', '?', '!']) {
+            if let Some(first) = words.first_mut() {
+                *first = capitalize(first);
+            }
+        }
+        if window_end {
+            let last = match words.last_mut() {
+                Some(w) => w,
+                None => &mut suffix,
+            };
+            let keep = last.len() - trailing_punct(last).len();
+            self.pending_punct = last.split_off(keep);
+        }
+        self.text.push_str(&suffix);
+        append_words(&mut self.text, &words);
+    }
+}
+
+/// "wait" → "Wait".
+fn capitalize(w: &str) -> String {
+    let mut chars = w.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+fn decode_with(
+    engine: &Option<SherpaEngine>,
+    hotwords: &[String],
+    samples: &[f32],
+) -> (String, Vec<Word>) {
+    let Some(engine) = engine else {
+        return Default::default();
+    };
+    let clip = AudioClip {
+        samples,
+        sample_rate: TARGET_RATE,
+    };
+    let ctx = EngineCtx {
+        hotwords,
+        prev_text: None,
+    };
+    match engine.transcribe(clip, &ctx) {
+        Ok(t) => {
+            tracing::debug!(ms = t.ms, secs = samples.len() as f32 / 16000.0, text = %t.text, "decoded");
+            (t.text, t.words)
+        }
+        Err(e) => {
+            tracing::warn!("decode failed: {e:#}");
+            Default::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_range_pads_and_clamps() {
+        // plain padding
+        assert_eq!(segment_range(1000, 500, 0, 10_000, 100), 900..1600);
+        // never re-decode audio before done_until
+        assert_eq!(segment_range(1000, 500, 950, 10_000, 100), 950..1600);
+        // clamp at the start and the end
+        assert_eq!(segment_range(50, 500, 0, 520, 100), 0..520);
+        // segment entirely before done_until → empty
+        assert!(segment_range(100, 100, 5000, 10_000, 10).is_empty());
+    }
+
+    #[test]
+    fn live_chunk_spacing() {
+        // (pending, typed_before, trailing_space, expected)
+        let cases = [
+            ("Hello there", false, false, "Hello there"),
+            ("Hello there.", false, true, "Hello there. "),
+            (" how are", true, false, " how are"),
+            (". How are you?", true, true, ". How are you? "),
+            ("", true, true, " "),
+            ("", false, true, ""),
+            ("", true, false, ""),
+            (" ", true, false, ""),
+        ];
+        for (text, before, trailing, want) in cases {
+            assert_eq!(
+                live_chunk(text, before, trailing),
+                want,
+                "{text:?} {before} {trailing}"
+            );
+        }
+    }
+
+    #[test]
+    fn pipeline_keeps_chunk_spacing() {
+        let ctx = crate::postprocess::PostCtx {
+            dictionary: vec![("ChatGPT".into(), "ChatGPT".into())],
+            ..Default::default()
+        };
+        let run = |t: &str| crate::postprocess::run_pipeline(t, &ctx);
+        assert_eq!(run(" chat GPT is"), " ChatGPT is");
+        assert_eq!(run(". Then we"), ". Then we");
+        assert_eq!(run(" left"), " left");
+    }
+
+    #[test]
+    fn append_words_spaces() {
+        let mut text = String::new();
+        append_words(&mut text, &[]);
+        assert_eq!(text, "");
+        append_words(&mut text, &w(&["Hello", " there."]));
+        assert_eq!(text, "Hello there.");
+        append_words(&mut text, &w(&["", "How", "are"]));
+        assert_eq!(text, "Hello there. How are");
+    }
+
+    fn w(words: &[&str]) -> Vec<String> {
+        words.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn stable_new_words_table() {
+        // (prev decode, newest decode, already committed, expected new words)
+        let cases: &[(&str, &str, &[&str], &[&str])] = &[
+            // identical decodes: all but the last word
+            ("I think that", "I think that", &[], &["I", "think"]),
+            // the newest decode grew: the common prefix, minus its own last word
+            ("I think", "I think that we", &[], &["I", "think"]),
+            // changed last word: held back anyway
+            (
+                "I went to the store",
+                "I went to the stores",
+                &[],
+                &["I", "went", "to", "the"],
+            ),
+            // a changed word in the middle stops the prefix there
+            (
+                "I want to go home now",
+                "I went to go home now",
+                &[],
+                &["I"],
+            ),
+            ("want to go home", "went to go home", &[], &[]),
+            ("so I want to go", "so I went to go", &[], &["so", "I"]),
+            // punctuation and case differences still agree; spelling comes from the newest
+            (
+                "hello world. how are",
+                "Hello, world how are you",
+                &[],
+                &["Hello,", "world", "how", "are"],
+            ),
+            ("it's fine ok", "its fine, OK", &[], &["its", "fine,"]),
+            // the newest decode is shorter than the previous one
+            (
+                "one two three four five",
+                "one two three",
+                &[],
+                &["one", "two"],
+            ),
+            // part already committed: only the rest
+            (
+                "I think that we should",
+                "I think that we should go",
+                &["I", "think"],
+                &["that", "we", "should"],
+            ),
+            // already committed beyond the stable prefix: nothing
+            ("a b c d", "a b c", &["a", "b", "c", "d"], &[]),
+            ("a b c d", "a b c d", &["a", "b", "c"], &[]),
+            // a committed word decoded differently now: carry on after it, nothing taken back
+            ("a b c d", "a b x d e", &["a", "b", "c"], &["d"]),
+            // the newest decode gained a word at the front: no double typing
+            (
+                "so I think that we",
+                "So, I think that we",
+                &["I", "think"],
+                &["that"],
+            ),
+            // empty inputs
+            ("", "", &[], &[]),
+            ("", "hello there", &[], &[]),
+            ("hello there", "", &[], &[]),
+            ("hello", "hello", &[], &[]),
+        ];
+        for (prev, newest, committed, want) in cases {
+            let got = stable_new_words(prev, newest, &w(committed));
+            assert_eq!(got.suffix, "", "{prev:?} → {newest:?}");
+            assert_eq!(
+                got.words,
+                w(want),
+                "{prev:?} → {newest:?} after {committed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stable_new_words_grown_word() {
+        // (prev, newest, committed, expected suffix, expected words)
+        type Case<'a> = (&'a str, &'a str, &'a [&'a str], &'a str, &'a [&'a str]);
+        let cases: &[Case] = &[
+            // typed "chat", both decodes now say "ChatGPT": type "GPT", then the agreed words
+            (
+                "I asked ChatGPT Astra",
+                "I asked ChatGPT Astra is",
+                &["I", "asked", "chat"],
+                "GPT",
+                &["Astra"],
+            ),
+            // only the newest says so: wait
+            (
+                "I asked chat GPT",
+                "I asked ChatGPT Astra",
+                &["I", "asked", "chat"],
+                "",
+                &[],
+            ),
+            // the grown word is the newest's last word: wait
+            (
+                "I asked ChatGPT",
+                "I asked ChatGPT",
+                &["I", "asked", "chat"],
+                "",
+                &[],
+            ),
+        ];
+        for (prev, newest, committed, suffix, words) in cases {
+            let got = stable_new_words(prev, newest, &w(committed));
+            assert_eq!(
+                (got.suffix.as_str(), got.words),
+                (*suffix, w(words)),
+                "{prev:?} → {newest:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn align_table() {
+        // (committed, decode, expected cut, expected rest of a grown word)
+        let cases: &[(&[&str], &str, usize, &str)] = &[
+            (
+                &["explain", "the", "trade"],
+                "explain the trade-offs.",
+                3,
+                "-offs.",
+            ),
+            (&["asked", "chat"], "asked ChatGPT Astra", 2, "GPT"),
+            (&["I", "want"], "I wanted to go", 2, "ed"),
+            (&["I", "went"], "I want to go", 2, ""),
+            (&["chat", "GPT."], "ChatGPT Astra", 1, ""),
+            (&[], "a b", 0, ""),
+            // numbers written as digits in one decode and as words in the next
+            (
+                &["I", "say", "it,", "opus", "5.5,", "I", "say"],
+                "I say it, opus five point five, I say it, opus",
+                9,
+                "",
+            ),
+            (&["opus", "five", "point", "five"], "opus 5.5 I said", 2, ""),
+            (&["version", "5"], "version 5.5 is", 2, ".5"),
+            (&["it", "costs", "1.5"], "it costs 1.50 now", 3, "0"),
+            (&["1", "2"], "1, 2, 3", 2, ""),
+        ];
+        for (committed, decode, j, rest) in cases {
+            let words: Vec<&str> = decode.split_whitespace().collect();
+            assert_eq!(
+                align(&w(committed), &words),
+                (*j, rest.to_string()),
+                "{committed:?} in {decode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn key_letters_spell_numbers() {
+        let k = |w: &str| key_word(w).into_iter().collect::<String>();
+        assert_eq!(k("5.5,"), "fivepointfive");
+        assert_eq!(k("Opus"), "opus");
+        assert_eq!(k("end."), "end");
+        assert_eq!(k("3."), "three");
+        assert_eq!(k("v2"), "vtwo");
+        assert_eq!(after_letters("5.5,", 4), ".5,");
+        assert_eq!(after_letters("5.5,", 13), ",");
+        assert_eq!(after_letters("GPT.", 3), ".");
+    }
+
+    #[test]
+    fn committed_end_aligns() {
+        // (committed, new decode, expected cut)
+        let cases: &[(&[&str], &str, usize)] = &[
+            (&[], "a b c", 0),
+            (&["a", "b"], "a b c", 2),
+            (&["a", "b"], "", 0),
+            (&["I", "think"], "So I think that", 3),
+            (&["So", "I", "think"], "I think that is", 2),
+            (&["I", "went"], "I want to go", 2),
+            (&["a", "b", "c", "d"], "a b", 2),
+            // merged and split words line up by letters
+            (
+                &["I", "asked", "chat", "GPT."],
+                "I asked ChatGPT Astra is",
+                3,
+            ),
+            (&["I", "asked", "ChatGPT"], "I asked chat GPT, Astra", 4),
+        ];
+        for (committed, decode, want) in cases {
+            let words: Vec<&str> = decode.split_whitespace().collect();
+            assert_eq!(
+                committed_end(&w(committed), &words),
+                *want,
+                "{committed:?} in {decode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn segment_committer_flow() {
+        let part = |seg: &mut SegmentCommitter, t: &str| seg.partial(t, &[], 99_000, 0).0.words;
+        let mut seg = SegmentCommitter::default();
+        assert!(part(&mut seg, "Hello").is_empty());
+        assert_eq!(seg.preview(), "Hello");
+        assert_eq!(part(&mut seg, "Hello there how"), w(&["Hello"]));
+        let (c, _) = seg.partial("Hello there, how are", &[], 0, 0);
+        assert_eq!(c.words, w(&["there,", "how"]));
+        assert_eq!(c.before.as_deref(), Some("Hello"));
+        assert_eq!(seg.preview(), "are");
+        // the final decode types only the rest, even if it disagrees with typed words; no word
+        // times → no context kept
+        let (c, ctx) = seg.finish("Hello there. How are you today?", &[]);
+        assert_eq!(c.words, w(&["are", "you", "today?"]));
+        assert_eq!(c.before.as_deref(), Some("How"));
+        assert_eq!(ctx, None);
+        assert_eq!(seg.preview(), "");
+        assert_eq!(seg.finish("Next one.", &[]).0.words, w(&["Next", "one."]));
+        // final decode shorter than what was typed: nothing more, nothing taken back
+        let mut seg = SegmentCommitter::default();
+        part(&mut seg, "a b c d e");
+        part(&mut seg, "a b c d e");
+        assert!(seg.finish("a b", &[]).0.words.is_empty());
+    }
+
+    #[test]
+    fn segment_committer_keeps_context_after_pause() {
+        let mut seg = SegmentCommitter::default();
+        let ws = timed(&[
+            ("I", 0, 200),
+            ("asked", 300, 700),
+            ("chat", 800, 1100),
+            ("GPT.", 1200, 1600),
+        ]);
+        // all words are within 2 s of the end → the whole window is context
+        let (c, ctx) = seg.finish("I asked chat GPT.", &ws);
+        assert_eq!(c.words, w(&["I", "asked", "chat", "GPT."]));
+        assert_eq!(ctx, Some(0));
+        // next window = context + new speech; the context words are not typed again
+        let part = |seg: &mut SegmentCommitter, t: &str| seg.partial(t, &[], 3000, 0).0;
+        assert!(part(&mut seg, "I asked ChatGPT Astra is").words.is_empty());
+        let c = part(&mut seg, "I asked ChatGPT Astra is great");
+        assert_eq!(c.words, w(&["Astra", "is"]));
+        assert_eq!(c.before.as_deref(), Some("ChatGPT"));
+    }
+
+    #[test]
+    fn partial_payload_shape() {
+        let json = serde_json::to_value(TranscriptPartial {
+            final_text: "a".into(),
+            partial_text: "b".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"final_text": "a", "partial_text": "b"})
+        );
+    }
+
+    /// Words with times: (text, start_ms, end_ms).
+    fn timed(words: &[(&str, u32, u32)]) -> Vec<Word> {
+        words
+            .iter()
+            .map(|&(t, a, b)| Word {
+                text: t.into(),
+                start_ms: a,
+                end_ms: b,
+                confidence: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reanchor_point_table() {
+        let ws = timed(&[
+            ("one", 200, 500),
+            ("two", 600, 900),
+            ("three", 1500, 1600),
+            ("four", 1640, 2000),
+            ("five", 2040, 2400),
+            ("six", 2440, 3000),
+            ("seven", 3100, 3600),
+            ("eight", 3700, 4400),
+            ("nine", 5500, 6000),
+        ]);
+        // (committed words, window ms, expected)
+        type Case = (usize, u32, Option<(usize, u32)>);
+        let cases: &[Case] = &[
+            // short window: leave it
+            (8, 5000, None),
+            // too little committed: can't move
+            (0, 6000, None),
+            (1, 6000, None),
+            // last committed "eight" ends at 4400 → context from ≤ 2400: "five" starts 2040, but
+            // "three" (within 600 ms before it) has a pause before it → cut mid-pause
+            (8, 6000, Some((2, 1200))),
+            // all nine: context from ≤ 4000 → "eight" at 3700; pause before it (100 ms) is too
+            // short, "seven" at 3100 has a 100 ms gap too → cut in the gap before "eight" anyway
+            (9, 6000, Some((7, 3650))),
+            // committed only up to "four": no word starts 2 s before its end → don't move
+            (4, 6000, None),
+            // the cut would be less than MIN_ADVANCE_MS into the window → don't move
+            (6, 6000, None),
+        ];
+        for &(committed, window, want) in cases {
+            assert_eq!(
+                reanchor_point(&ws, committed, window),
+                want,
+                "{committed} {window}"
+            );
+        }
+        let touching = timed(&[
+            ("a", 0, 1000),
+            ("b", 1000, 1500),
+            ("c", 1500, 2000),
+            ("d", 2000, 4000),
+        ]);
+        // words touching and no pause nearby: cut CUT_MARGIN_MS before the word
+        assert_eq!(reanchor_point(&touching, 4, 6000), Some((3, 1940)));
+    }
+
+    #[test]
+    fn segment_committer_moves_long_window() {
+        let mut seg = SegmentCommitter::default();
+        let text = "one two three four five six";
+        let ws = timed(&[
+            ("one", 200, 500),
+            ("two", 600, 900),
+            ("three", 1300, 1600),
+            ("four", 2100, 2500),
+            ("five", 2600, 3500),
+            ("six", 4800, 5200),
+        ]);
+        let (c, cut) = seg.partial(text, &ws, 5500, 0);
+        assert_eq!((c.words, cut), (vec![], None));
+        // second agreeing decode commits one..five and moves the window into the pause before "three"
+        let (c, cut) = seg.partial(text, &ws, 5800, 0);
+        assert_eq!(c.words, w(&["one", "two", "three", "four", "five"]));
+        assert_eq!(cut, Some(1100));
+        assert_eq!(seg.preview(), "six");
+        // the next decode starts at "three"; only the words after the context are new
+        let (c, cut) = seg.partial("three four five six seven eight", &[], 3000, 0);
+        assert_eq!((c.words, cut), (w(&["six"]), None));
+        // the final decode of the window types only the rest
+        assert_eq!(
+            seg.finish("Three, four, five, six, seven, eight.", &[])
+                .0
+                .words,
+            w(&["seven,", "eight."])
+        );
+    }
+
+    /// A scripted decoder: returns `text` with evenly spaced word times over the window.
+    fn fake(text: &str) -> impl FnOnce(&[f32]) -> (String, Vec<Word>) + '_ {
+        move |win: &[f32]| {
+            let n = text.split_whitespace().count().max(1) as u32;
+            let ms = (win.len() / SAMPLES_PER_MS) as u32;
+            let words = text
+                .split_whitespace()
+                .enumerate()
+                .map(|(i, t)| Word {
+                    text: t.into(),
+                    start_ms: ms * i as u32 / n,
+                    end_ms: ms * (i as u32 + 1) / n - 20,
+                    confidence: None,
+                })
+                .collect();
+            (text.to_string(), words)
+        }
+    }
+
+    #[test]
+    fn live_never_types_lone_punctuation() {
+        let sec = TARGET_RATE as usize;
+        let audio = vec![0.0f32; sec * 6];
+        let mut live = Live::default();
+        // a click decoded as "." on its own, then real words
+        live.segment_end(&audio[..sec * 2], sec / 2, sec, fake("."));
+        assert_eq!(live.text, "");
+        live.segment_end(&audio[..sec * 4], sec * 2, sec, fake("Chat GPT Astra."));
+        assert_eq!(live.text, "Chat GPT Astra");
+        live.end();
+        assert_eq!(live.text, "Chat GPT Astra.");
+        // nothing but punctuation in the whole recording: nothing at all
+        let mut live = Live::default();
+        live.segment_end(&audio[..sec * 2], sec / 2, sec, fake(". ?"));
+        live.end();
+        assert_eq!(live.text, "");
+    }
+
+    #[test]
+    fn live_holds_back_punctuation_at_pauses() {
+        let sec = TARGET_RATE as usize;
+        let audio = vec![0.0f32; sec * 10];
+        let mut live = Live {
+            tuning: LiveTuning {
+                hold_ms: 0,
+                first_ms: 0,
+                ..LiveTuning::default()
+            },
+            ..Live::default()
+        };
+        live.speech(sec);
+        assert!(live.partial(&audio[..sec * 2], fake("I asked chat")));
+        live.partial(&audio[..sec * 2 + 4000], fake("I asked chat GPT"));
+        assert_eq!(live.text, "I asked chat");
+        // a short pause: the VAD closes the segment, the decode ends with a full stop
+        live.segment_end(
+            &audio[..sec * 3],
+            sec,
+            sec + 4000,
+            fake("I asked chat GPT."),
+        );
+        assert_eq!(live.text, "I asked chat GPT");
+        // the sentence goes on: decoded with context, there is no full stop after all
+        live.speech(sec * 4);
+        live.partial(&audio[..sec * 4], fake("I asked ChatGPT Astra is"));
+        live.partial(
+            &audio[..sec * 4 + 4000],
+            fake("I asked ChatGPT Astra is great"),
+        );
+        assert_eq!(live.text, "I asked chat GPT Astra is");
+        live.segment_end(
+            &audio[..sec * 5],
+            sec * 3,
+            sec + 4000,
+            fake("I asked ChatGPT Astra is great."),
+        );
+        assert_eq!(live.text, "I asked chat GPT Astra is great");
+        // a new sentence after a pause: the full stop is kept
+        live.speech(sec * 6);
+        live.partial(&audio[..sec * 7], fake("Astra is great. Then we"));
+        live.partial(
+            &audio[..sec * 7 + 4000],
+            fake("Astra is great. Then we left"),
+        );
+        assert_eq!(live.text, "I asked chat GPT Astra is great. Then we");
+        // the decodes disagree about the full stop after "left": it stays, and the next word
+        // gets a capital
+        live.segment_end(
+            &audio[..sec * 8],
+            sec * 6,
+            sec + 4000,
+            fake("Then we left."),
+        );
+        live.speech(sec * 9);
+        live.partial(&audio[..sec * 9], fake("Then we left. Wait for"));
+        live.partial(&audio[..sec * 9 + 4000], fake("then we left wait for my"));
+        assert_eq!(
+            live.text,
+            "I asked chat GPT Astra is great. Then we left. Wait for"
+        );
+        // stop: the rest, then the last held-back punctuation goes in
+        live.segment_end(
+            &audio[..sec * 10],
+            sec * 8,
+            sec + 4000,
+            fake("left. Wait for my approval?"),
+        );
+        assert_eq!(
+            live.text,
+            "I asked chat GPT Astra is great. Then we left. Wait for my approval"
+        );
+        live.end();
+        assert_eq!(
+            live.text,
+            "I asked chat GPT Astra is great. Then we left. Wait for my approval?"
+        );
+    }
+
+    fn read_wav(name: &str) -> Vec<f32> {
+        let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap()
+            .join("bench")
+            .join("recordings")
+            .join(name);
+        read_wav_path(&wav)
+    }
+
+    fn read_wav_path(wav: &std::path::Path) -> Vec<f32> {
+        let bytes = std::fs::read(&wav).unwrap();
+        let pos = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+        bytes[pos..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b) as f32 / 32768.0)
+            .collect()
+    }
+
+    /// Runs `Live` on a recording in 30 ms chunks, like the worker (partials every
+    /// `PARTIAL_EVERY` of audio while the VAD hears speech). Prints the timeline of typed text
+    /// and the decode times; returns the full text.
+    fn simulate_live(
+        engine: &SherpaEngine,
+        vad: &Segmenter,
+        audio: &[f32],
+        tuning: LiveTuning,
+        verbose: bool,
+    ) -> (String, Vec<f32>) {
+        use std::cell::RefCell;
+        let rate = TARGET_RATE as f32;
+        let every = (PARTIAL_EVERY.as_millis() as usize * TARGET_RATE as usize) / 1000;
+        // (decode ms, window seconds), and whether word times matched the text
+        let last = RefCell::new((0u32, 0f32));
+        // FV_HOTWORDS="Opus,ChatGPT": decode with these hotwords (the engine must use beam search).
+        let hotwords: Vec<String> = std::env::var("FV_HOTWORDS")
+            .map(|h| h.split(',').map(|w| w.trim().to_string()).collect())
+            .unwrap_or_default();
+        let decode = |samples: &[f32]| {
+            let t = engine
+                .transcribe(
+                    AudioClip {
+                        samples,
+                        sample_rate: TARGET_RATE,
+                    },
+                    &EngineCtx {
+                        hotwords: &hotwords,
+                        prev_text: None,
+                    },
+                )
+                .unwrap();
+            *last.borrow_mut() = (t.ms, samples.len() as f32 / rate);
+            if std::env::var("FV_TRACE").is_ok() {
+                println!(
+                    "      decode {:.1}s: {}",
+                    samples.len() as f32 / rate,
+                    t.text
+                );
+            }
+            (t.text, t.words)
+        };
+        vad.reset();
+        let mut live = Live {
+            tuning,
+            ..Live::default()
+        };
+        let (mut partial_ms, mut final_ms) = (Vec::new(), Vec::new());
+        // When each word (by index in the whole text) first showed up in a partial.
+        let mut first_seen: Vec<f32> = Vec::new();
+        let mut lags = Vec::new();
+        let (mut live_words, mut end_words) = (0usize, 0usize);
+        let (mut pos, mut last_partial, mut finished) = (0usize, 0usize, false);
+        let words_in = |t: &str| t.split_whitespace().count();
+        while !finished {
+            let end = (pos + 480).min(audio.len());
+            vad.accept(&audio[pos..end]);
+            pos = end;
+            if pos == audio.len() {
+                vad.flush();
+                finished = true;
+            }
+            let now = pos as f32 / rate;
+            for sg in vad.pop_finished() {
+                if std::env::var("FV_LAG").is_ok() {
+                    println!(
+                        "VADLAG segment starts {:.2}s, window started {:.2}s",
+                        sg.start as f32 / rate,
+                        live.live_from.map_or(-1.0, |f| f as f32 / rate)
+                    );
+                }
+                let before = live.text.len();
+                live.segment_end(&audio[..pos], sg.start, sg.samples.len(), decode);
+                let (ms, win) = *last.borrow();
+                final_ms.push(ms);
+                let added = live.text[before..].to_string();
+                end_words += words_in(&added);
+                if verbose {
+                    println!(
+                        "  {:6.2}s  pause ({win:.1} s, {ms} ms) +{added:?}",
+                        now + ms as f32 / 1000.0
+                    );
+                }
+            }
+            if !finished && vad.speaking() {
+                live.speech(pos);
+                if pos - last_partial >= every {
+                    last_partial = pos;
+                    let before = live.text.len();
+                    let n_before = words_in(&live.text);
+                    *last.borrow_mut() = (0, 0.0);
+                    let changed = live.partial(&audio[..pos], decode);
+                    let (ms, win) = *last.borrow();
+                    if win > 0.0 {
+                        partial_ms.push((ms, win));
+                    }
+                    if !changed {
+                        continue;
+                    }
+                    let seen = words_in(&live.text) + words_in(&live.preview());
+                    while first_seen.len() < seen {
+                        first_seen.push(now);
+                    }
+                    let added = live.text[before..].to_string();
+                    if !added.is_empty() {
+                        let typed_at = now + ms as f32 / 1000.0;
+                        for k in n_before..words_in(&live.text) {
+                            lags.push(typed_at - first_seen.get(k).copied().unwrap_or(now));
+                        }
+                        live_words += words_in(&added);
+                        if verbose {
+                            println!("  {typed_at:6.2}s  live ({win:.1} s, {ms} ms) +{added:?}");
+                        }
+                    }
+                }
+            }
+        }
+        live.end();
+        let stats = |mut v: Vec<f32>| {
+            v.sort_by(f32::total_cmp);
+            if v.is_empty() {
+                return (0.0, 0.0);
+            }
+            (v[v.len() / 2], v[(v.len() * 9) / 10])
+        };
+        let all_lags = lags.clone();
+        let (lag_med, lag_p90) = stats(lags);
+        let (pm_med, pm_p90) = stats(partial_ms.iter().map(|(ms, _)| *ms as f32).collect());
+        let worst = partial_ms
+            .iter()
+            .max_by_key(|(ms, _)| *ms)
+            .copied()
+            .unwrap_or_default();
+        if !verbose {
+            return (live.text, all_lags);
+        }
+        println!(
+            "  audio {:.1} s | words typed live {live_words}, at pauses {end_words} | \
+             partial decode median {pm_med} ms, p90 {pm_p90} ms, worst {} ms on {:.1} s | \
+             pause decodes {final_ms:?} ms | first seen → typed: median {lag_med:.2} s, p90 {lag_p90:.2} s",
+            audio.len() as f32 / rate,
+            worst.0,
+            worst.1,
+        );
+        (live.text, all_lags)
+    }
+
+    /// Real model + VAD on bench recordings, fed in 30 ms chunks like the live worker.
+    /// Needs the installed models: cargo test real_audio -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_audio_through_vad_and_engine() {
+        let mut engine = SherpaEngine::new(
+            models::DEFAULT_MODEL_ID,
+            models::model_dir(models::DEFAULT_MODEL_ID).unwrap(),
+            4,
+        );
+        engine.load().unwrap();
+        let vad = Segmenter::new(&models::vad_path().unwrap()).unwrap();
+        for name in [
+            "tech_terms_001.wav",
+            "ai_prompts_056.wav",
+            "ai_prompts_060.wav",
+            "everyday_016.wav",
+        ] {
+            println!("{name}:");
+            let (text, _) =
+                simulate_live(&engine, &vad, &read_wav(name), LiveTuning::default(), true);
+            println!("  text: {text}");
+            if name == "tech_terms_001.wav" {
+                assert!(
+                    text.to_lowercase().contains("review the architecture"),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    /// `FV_WAV=a.wav;b.wav [FV_HOTWORDS=Opus,…] cargo test --release --lib live_on_wav -- --ignored
+    /// --nocapture`: live text and whole-clip text for any 16 kHz mono recordings.
+    #[test]
+    #[ignore = "needs the downloaded model and FV_WAV"]
+    fn live_on_wav() {
+        let hot = std::env::var("FV_HOTWORDS").is_ok();
+        let mut engine = SherpaEngine::with_options(
+            models::DEFAULT_MODEL_ID,
+            models::model_dir(models::DEFAULT_MODEL_ID).unwrap(),
+            4,
+            DecodeOptions::for_hotwords(hot),
+        );
+        engine.load().unwrap();
+        let vad = Segmenter::new(&models::vad_path().unwrap()).unwrap();
+        for path in std::env::var("FV_WAV").unwrap().split(';') {
+            let audio = read_wav_path(std::path::Path::new(path));
+            let verbose = std::env::var("FV_VERBOSE").is_ok();
+            let (text, _) = simulate_live(&engine, &vad, &audio, LiveTuning::default(), verbose);
+            let hotwords: Vec<String> = std::env::var("FV_HOTWORDS")
+                .map(|h| h.split(',').map(|w| w.trim().to_string()).collect())
+                .unwrap_or_default();
+            let clip = AudioClip {
+                samples: &audio,
+                sample_rate: TARGET_RATE,
+            };
+            let ctx = EngineCtx {
+                hotwords: &hotwords,
+                prev_text: None,
+            };
+            let t = engine.transcribe(clip, &ctx).unwrap();
+            if std::env::var("FV_WORDS").is_ok() {
+                let ws: Vec<&str> = t.words.iter().map(|w| w.text.as_str()).collect();
+                println!(
+                    "  {} words, {} by spaces: {ws:?}",
+                    ws.len(),
+                    t.text.split_whitespace().count()
+                );
+            }
+            let whole = t.text;
+            println!("{path}\n  live:  {text}\n  whole: {whole}");
+        }
+    }
+
+    /// Word error rate of `hyp` against `reference`, both compared lowercase without punctuation.
+    fn wer(reference: &str, hyp: &str) -> (usize, usize) {
+        let r: Vec<String> = reference
+            .split_whitespace()
+            .map(norm_word)
+            .filter(|w| !w.is_empty())
+            .collect();
+        let h: Vec<String> = hyp
+            .split_whitespace()
+            .map(norm_word)
+            .filter(|w| !w.is_empty())
+            .collect();
+        let mut row: Vec<usize> = (0..=h.len()).collect();
+        for (i, rw) in r.iter().enumerate() {
+            let mut next = vec![i + 1];
+            for (j, hw) in h.iter().enumerate() {
+                next.push(
+                    (row[j] + usize::from(rw != hw))
+                        .min(row[j + 1] + 1)
+                        .min(next[j] + 1),
+                );
+            }
+            row = next;
+        }
+        (row[h.len()], r.len())
+    }
+
+    /// Live typing against decoding each clip whole, on the bench recordings with references.
+    /// FV_HOLDS="0,300,600" picks hold-back values to compare, FV_STEP=2 every 2nd clip.
+    /// cargo test --release live_vs_whole -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_vs_whole_on_bench() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap()
+            .join("bench")
+            .join("recordings");
+        // FV_TUNINGS="hold_ms:first_ms,..."
+        let holds: Vec<LiveTuning> = std::env::var("FV_TUNINGS")
+            .unwrap_or_else(|_| "0:0".into())
+            .split(',')
+            .map(|h| {
+                let v: Vec<u32> = h.trim().split(':').map(|x| x.parse().unwrap()).collect();
+                LiveTuning {
+                    hold_ms: v[0],
+                    first_ms: v[1],
+                    lookback_ms: v.get(2).copied().unwrap_or(LOOKBACK_MS),
+                }
+            })
+            .collect();
+        let step: usize = std::env::var("FV_STEP")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".wav"))
+            .collect();
+        names.sort();
+        let mut engine = SherpaEngine::new(
+            models::DEFAULT_MODEL_ID,
+            models::model_dir(models::DEFAULT_MODEL_ID).unwrap(),
+            4,
+        );
+        engine.load().unwrap();
+        let vad = Segmenter::new(&models::vad_path().unwrap()).unwrap();
+        // per config: (word errors, ref words, clips whose first 2 words differ, lags)
+        let mut whole = (0, 0, 0);
+        let mut live = vec![(0, 0, 0, Vec::new()); holds.len()];
+        let first2 = |reference: &str, hyp: &str| {
+            let f = |t: &str| {
+                t.split_whitespace()
+                    .map(norm_word)
+                    .filter(|w| !w.is_empty())
+                    .take(2)
+                    .collect::<Vec<_>>()
+            };
+            usize::from(f(reference) != f(hyp))
+        };
+        for name in names.iter().step_by(step) {
+            let Ok(reference) = std::fs::read_to_string(dir.join(name.replace(".wav", ".txt")))
+            else {
+                continue;
+            };
+            let audio = read_wav(name);
+            let t = engine
+                .transcribe(
+                    AudioClip {
+                        samples: &audio,
+                        sample_rate: TARGET_RATE,
+                    },
+                    &EngineCtx::default(),
+                )
+                .unwrap()
+                .text;
+            let (e, n) = wer(&reference, &t);
+            whole = (whole.0 + e, whole.1 + n, whole.2 + first2(&reference, &t));
+            for (i, &tuning) in holds.iter().enumerate() {
+                let (text, lags) = simulate_live(&engine, &vad, &audio, tuning, false);
+                let (e, n) = wer(&reference, &text);
+                let l = &mut live[i];
+                l.0 += e;
+                l.1 += n;
+                l.2 += first2(&reference, &text);
+                l.3.extend(lags);
+                if std::env::var("FV_TRACE").is_ok() && e > wer(&reference, &t).0 {
+                    println!(
+                        "{name} {tuning:?}\n  ref:   {reference}\n  whole: {t}\n  live:  {text}"
+                    );
+                }
+            }
+        }
+        println!(
+            "whole clip: WER {:.2}% ({} / {} words), first two words wrong in {} clips",
+            100.0 * whole.0 as f32 / whole.1 as f32,
+            whole.0,
+            whole.1,
+            whole.2
+        );
+        for (i, tuning) in holds.iter().enumerate() {
+            let (e, n, f, lags) = &mut live[i];
+            lags.sort_by(f32::total_cmp);
+            let pct = |q: usize| lags.get(lags.len() * q / 100).copied().unwrap_or(0.0);
+            println!(
+                "live {tuning:?}: WER {:.2}% ({e} / {n}), first two words wrong in {f} clips, \
+                 first seen → typed median {:.2} s, p90 {:.2} s",
+                100.0 * *e as f32 / *n as f32,
+                pct(50),
+                pct(90)
+            );
+        }
+    }
+}

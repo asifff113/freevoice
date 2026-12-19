@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Permissions for the FreeVoice windows",
+  "windows": ["settings", "history", "overlay"],
+  "permissions": [
+    "core:default"
+  ]
+}

@@ -22,5 +22,9 @@ See past dictations, re-paste them, and teach the app from mistakes.
 - [ ] Audio export produces a valid WAV + TXT pair that `bench/run.py` can score
 
 ## Questions
+- (2026-12-19, from the T10 vocabulary work) Settings now has "My words" (`vocabulary`): a term there is both
+  an engine hotword and a join/case fix ("chat GPT" → "ChatGPT"). When "learn this fix" sees a single
+  corrected term (split or wrongly cased, e.g. "Chat GPT" → "ChatGPT"), offering "add to My words" is
+  probably better than a dictionary pair; a sound-alike ("Estra" → "Astra") still needs a pair.
 
 ## Done notes

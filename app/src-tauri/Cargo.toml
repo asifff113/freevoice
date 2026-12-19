@@ -1,0 +1,44 @@
+[package]
+name = "freevoice"
+version = "0.1.0"
+description = "FreeVoice: offline voice-to-text for Windows"
+authors = ["FreeVoice"]
+license = "GPL-3.0-only"
+repository = "https://github.com/asifff113/freevoice"
+edition = "2021"
+
+[lib]
+# The `_lib` suffix keeps the lib name different from the bin name (cargo issue #8519 on Windows).
+name = "freevoice_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+sherpa-onnx = "2.0.4"
+cpal = "0.18.2"
+ringbuf = "0.6.0"
+arboard = "3.7.0"
+crossbeam-channel = "0.5.17"
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Registry"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+# Size-focused release settings (fine-tuned in T15). https://tauri.app/concept/size/
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

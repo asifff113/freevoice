@@ -15,7 +15,7 @@ Already on this PC: Python 3.13, Node, pnpm, git, uv. Missing: **Rust** and the 
 
 ## Acceptance criteria
 - [x] `cargo --version` and `cargo tauri --version` both work
-- [ ] The folder is a git repository with the docs committed (repo created, first commit waiting for the user's OK)
+- [x] The folder is a git repository with the docs committed (first commit 4eee563)
 
 ## Questions
 
