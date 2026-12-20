@@ -118,6 +118,36 @@ properly, (3) a full stop was added before the sentence was finished.
   a breath, and the final flush types instead of pasting once live keys were typed. Removed the now-unused
   `Commit::is_empty` (the clippy error the vocabulary session saw).
 
+### Third live test: "Opus 5.5" said several times → repeated fragments (2026-12-20)
+User's output: "I see opaque fake point five. I say it opposed five point five. … I said it sight sight
+side …" (phrases typed twice, fragments). Reproduced offline with Windows TTS clips of the phrase repeated
+6× (short, long and no pauses, fast) through the new ignored test `live_on_wav` (`FV_WAV=a.wav;b.wav`,
+optional `FV_HOTWORDS`, `FV_VERBOSE`, `FV_TRACE`).
+- **Root cause:** digit tokens carry no word mark, so `words_from_tokens` made "opus 5.5," one timed word
+  while the text had two. Word times then never matched the text, which silently turned off the 5 s window
+  cap, the context across pauses and the hold-back: windows grew to 9 s+, decodes to ~1 s, and alignment
+  on long repetitive windows went wrong. Fix (`engine/sherpa.rs`): words now come from the text, with each
+  token's letters matched to it (falls back to the word marks if they don't spell the text).
+- The model writes the same number as "5.5" in one decode and "five point five" in the next. `align` now
+  compares digits spelled out ("5.5" = "fivepointfive", `key_letters`), so the switch no longer throws
+  the alignment off.
+- The model often drops or garbles the context words at the start of a window, and with repeated phrases
+  the letter alignment can then land a whole phrase off. `SegmentCommitter` now tracks where in the window
+  the committed text ends (`committed_ms`) and checks the letter cut against it (`cut_fits`: the last
+  committed word started before then, the next word not well before). If it doesn't fit, the last 3
+  committed words are matched by letters anywhere within 1 s of that time (`tail_cut`), else by time
+  alone (`time_cut`).
+- Numbers are committed only once a word follows them (`without_open_number`), so a number still being
+  said is not typed half ("five point" then "5.5"), and the chunk reaches the T10 formatter whole
+  ("opus five point five I" → "opus 5.5 I").
+- Regression tests: `repeated_phrases_are_typed_once`, `numbers_commit_once_a_word_follows`,
+  `key_letters_spell_numbers`, number cases in `align_table`, `words_from_tokens_groups_pieces`.
+- TTS clips, before → after: the fast clip had ~9 phrases for 6 with fragments; all four clips now have
+  each phrase once, no lost words.
+- Accuracy is the model hearing "Opus" as "opaque/opposed": add "Opus" under Settings → My words (hotwords
+  + spelling). The model can't be retrained on the user's PC in any practical way; My words, the number
+  formatter and a bigger model are the levers (T20 covers fine-tuning).
+
 **Known limits / left undone:**
 - Typed text is never taken back. When the final decode disagrees with committed words, only the words after
   the aligned point are typed (e.g. a committed "went" stays even if the final says "want").

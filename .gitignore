@@ -15,6 +15,9 @@ Thumbs.db
 # Secrets
 .env
 .env.*
+!.env.example
+*.pem
+*.key
 
 # Speech models and anything ONNX (never commit; they are downloaded by scripts/setup-models.ps1)
 *.onnx
@@ -39,5 +42,7 @@ history.db
 *.exe
 *.msi
 
-# Local tooling
+# Local tooling & multi-AI handoff bundle
 .claude/
+HANDOFF.md
+ai-project-kit.zip

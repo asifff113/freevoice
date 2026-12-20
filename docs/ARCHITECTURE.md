@@ -222,6 +222,12 @@ being spoken not committed yet; the overlay no longer shows them), `transcript_r
 4. **Clean input audio.** VAD trimming, gain normalization, warn when the mic level is too low or clipping.
 5. **Learn from corrections.** Fixing a transcript in History offers to add the fix to the dictionary and to
    save the clip as a new benchmark sample. Re-run the benchmark after every change: no regressions allowed.
+6. **Continual daily & community fine-tuning flywheel (`docs/CONTINUAL_IMPROVEMENT_PLAN.md`, `T17`–`T20`).**
+   Eliminate thinking-pause and sentence-start full-stop artifacts (`T17`), capture opt-in 16 kHz daily voice
+   clips paired with 1-click user edits (`T18`) and voluntary friend `.fvpack.zip` feedback bundles (`T19`),
+   and periodically fine-tune `nvidia/parakeet-tdt-0.6b-v2` in `bench/finetune/` with a 30% replay mix and
+   pause-bridged negative-period examples, exporting back to `sherpa-onnx` int8 ONNX only when `gate.py`
+   proves strictly better Raw WER and zero leading-period regressions (`T20`).
 
 ## 8. Security and privacy
 - Offline by default; network only for model download (from Hugging Face, checksum-verified) and opt-in cloud.
