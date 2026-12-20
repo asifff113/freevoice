@@ -36,6 +36,8 @@ export interface Settings {
   dictionary: DictEntry[];
   /** "My words": terms to spell exactly like this; hotwords for the engine too. */
   vocabulary: string[];
+  /** Built-in AI & developer vocabulary and sound-alike rules (~120 terms). */
+  default_pack_on: boolean;
   llm: LlmConfig;
   start_with_windows: boolean;
 }

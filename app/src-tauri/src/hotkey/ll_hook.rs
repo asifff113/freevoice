@@ -4,7 +4,7 @@
 //! Rules: the hook must return within a few ms (Windows silently removes slow hooks), so it only updates
 //! state and sends an event on a channel.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crossbeam_channel::Sender;
@@ -14,6 +14,11 @@ use super::HotkeyEvent;
 
 /// Set by the controller while recording, so the hook knows to treat Esc as "cancel".
 pub static RECORDING: AtomicBool = AtomicBool::new(false);
+
+/// Counts the key presses the user made themselves (not injected by a program) while recording.
+/// A change means the user typed, pressed Enter or clicked around: the dictation must start a
+/// fresh sentence, so a buffered "." must not be flushed at the start of the next one (T17).
+pub static USER_KEY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const VK_ESCAPE: u32 = 0x1B;
 const VK_LSHIFT: u32 = 0xA0;
@@ -27,6 +32,24 @@ const VK_RWIN: u32 = 0x5C;
 const VK_SHIFT: u32 = 0x10;
 const VK_CONTROL: u32 = 0x11;
 const VK_MENU: u32 = 0x12;
+
+/// Modifier keys never end a sentence on their own.
+fn is_modifier_key(vk: u32) -> bool {
+    matches!(
+        vk,
+        VK_SHIFT
+            | VK_CONTROL
+            | VK_MENU
+            | VK_LSHIFT
+            | VK_RSHIFT
+            | VK_LCONTROL
+            | VK_RCONTROL
+            | VK_LMENU
+            | VK_RMENU
+            | VK_LWIN
+            | VK_RWIN
+    )
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct KeyOutcome {
@@ -257,6 +280,12 @@ unsafe extern "system" fn hook_proc(
                 .ok()
                 .and_then(|mut t| t.as_mut().map(|t| t.on_key(kb.vkCode, down, recording)));
             if let Some(o) = outcome {
+                // A key the user pressed themselves (not the hotkey, not Esc) means the user
+                // typed, pressed Enter or clicked into another field: the next spoken words
+                // start a new sentence and must not get a stale "." in front (T17).
+                if down && recording && !o.swallow && !is_modifier_key(kb.vkCode) {
+                    USER_KEY_SEQ.fetch_add(1, Ordering::Relaxed);
+                }
                 if let (Some(ev), Some(tx)) = (o.event, SENDER.get()) {
                     let _ = tx.send(ev);
                 }

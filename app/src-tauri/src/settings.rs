@@ -10,6 +10,7 @@ use crate::engine::models::DEFAULT_MODEL_ID;
 use crate::hotkey::HotkeyMode;
 use crate::output::inserter::InsertMode;
 use crate::postprocess::LlmConfig;
+use crate::postprocess::TrailingPeriodMode;
 
 pub const FILE_NAME: &str = "settings.json";
 const APP_DIR: &str = "FreeVoice";
@@ -59,8 +60,12 @@ pub struct Settings {
     /// "My words": names and terms to spell exactly like this ("ChatGPT", "Astra"). Each is a
     /// hotword for the engine and a dictionary entry that fixes its case and spacing ("chat GPT").
     pub vocabulary: Vec<String>,
+    /// Built-in Vibe-Coding & AI vocabulary and sound-alike rules (~120 terms).
+    pub default_pack_on: bool,
     pub llm: LlmConfig,
     pub start_with_windows: bool,
+    /// What to do with the period at the end of an utterance (T17).
+    pub trailing_period: TrailingPeriodMode,
 }
 
 impl Default for Settings {
@@ -80,8 +85,10 @@ impl Default for Settings {
             remove_fillers: true,
             dictionary: Vec::new(),
             vocabulary: Vec::new(),
+            default_pack_on: true,
             llm: LlmConfig::default(),
             start_with_windows: false,
+            trailing_period: TrailingPeriodMode::default(),
         }
     }
 }
@@ -148,39 +155,106 @@ impl Settings {
         out
     }
 
-    /// Hotwords for the engine: "My words" and every dictionary `to`.
+    /// Hotwords for the engine: "My words", every dictionary `to`, and (when `default_pack_on`
+    /// is true) the built-in Vibe-Coding & AI vocabulary and rule targets.
     pub fn hotwords(&self) -> Vec<String> {
         let mut out: Vec<String> = self.words().into_iter().map(String::from).collect();
+        let mut push_unique = |term: &str| {
+            let t = term.trim();
+            if !t.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(t)) {
+                out.push(t.to_string());
+            }
+        };
         for e in &self.dictionary {
-            let to = e.to.trim();
-            if !to.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(to)) {
-                out.push(to.to_string());
+            push_unique(&e.to);
+        }
+        if self.default_pack_on {
+            for &term in crate::postprocess::defaults::vocabulary() {
+                push_unique(term);
+            }
+            for r in crate::postprocess::defaults::rules() {
+                push_unique(&r.to);
             }
         }
         out
     }
 
-    /// Post-processing settings. Dictionary entries come first (an explicit "Estra" → "Astra"
-    /// rule beats nothing), then each word of "My words" as (word → word). Entries with
-    /// `require_nearby` are left out until the pipeline supports context rules (T10).
+    /// Post-processing settings. User dictionary entries and "My words" come first (so they
+    /// override defaults). Entries with `require_nearby` go to `context_rules`. When
+    /// `default_pack_on` is true, built-in Vibe-Coding vocabulary and rules are appended
+    /// (deduplicated case-insensitively and skipping any rule shadowed by a user entry).
     pub fn post_ctx(&self) -> crate::postprocess::PostCtx {
-        let mut dictionary: Vec<(String, String)> = self
-            .dictionary
-            .iter()
-            .filter(|e| e.require_nearby.is_empty())
-            .map(|e| (e.from.clone(), e.to.clone()))
-            .collect();
-        dictionary.extend(
-            self.words()
-                .into_iter()
-                .map(|w| (w.to_string(), w.to_string())),
-        );
+        use crate::postprocess::dictionary::key_of;
+        use crate::postprocess::ContextRule;
+        use std::collections::HashSet;
+
+        let mut user_rule_keys: HashSet<String> = HashSet::new();
+        let mut dictionary: Vec<(String, String)> = Vec::new();
+        let mut context_rules: Vec<ContextRule> = Vec::new();
+        let mut dict_keys: HashSet<String> = HashSet::new();
+
+        for e in &self.dictionary {
+            let k = key_of(&e.from);
+            if !k.is_empty() {
+                user_rule_keys.insert(k.clone());
+            }
+            if e.require_nearby.is_empty() {
+                dictionary.push((e.from.clone(), e.to.clone()));
+                dict_keys.insert(k);
+            } else {
+                context_rules.push(ContextRule {
+                    from: e.from.clone(),
+                    to: e.to.clone(),
+                    require_nearby: e.require_nearby.clone(),
+                });
+            }
+        }
+
+        let mut vocabulary: Vec<String> = Vec::new();
+        for w in self.words() {
+            vocabulary.push(w.to_string());
+            let k = key_of(w);
+            if dict_keys.insert(k) {
+                dictionary.push((w.to_string(), w.to_string()));
+            }
+        }
+
+        if self.default_pack_on {
+            for &term in crate::postprocess::defaults::vocabulary() {
+                if !vocabulary.iter().any(|v| v.eq_ignore_ascii_case(term)) {
+                    vocabulary.push(term.to_string());
+                }
+                let k = key_of(term);
+                if !user_rule_keys.contains(&k) && dict_keys.insert(k) {
+                    dictionary.push((term.to_string(), term.to_string()));
+                }
+            }
+            for r in crate::postprocess::defaults::rules() {
+                let k = key_of(&r.from);
+                if user_rule_keys.contains(&k) {
+                    continue;
+                }
+                if r.require_nearby.is_empty() {
+                    if dict_keys.insert(k) {
+                        dictionary.push((r.from, r.to));
+                    }
+                } else {
+                    context_rules.push(r);
+                }
+            }
+        }
+
         crate::postprocess::PostCtx {
             dictionary,
+            context_rules,
+            vocabulary,
+            prev_text: None,
             commands_on: self.commands_on,
             remove_fillers: self.remove_fillers,
             llm: (self.llm.provider != crate::postprocess::LlmProvider::Off)
                 .then(|| self.llm.clone()),
+            trailing_period: self.trailing_period,
+            at_end: false,
         }
     }
 
@@ -326,6 +400,7 @@ mod tests {
                     require_nearby: vec!["API".into()],
                 },
             ],
+            default_pack_on: false,
             ..Settings::default()
         };
         assert_eq!(
@@ -343,6 +418,8 @@ mod tests {
                 pair("Astra", "Astra"),
             ]
         );
+        assert_eq!(ctx.context_rules.len(), 1);
+        assert_eq!(ctx.context_rules[0].from, "jason");
         assert_eq!(
             crate::postprocess::run_pipeline("Chat GPT Estra and chat GPT Astra", &ctx),
             "ChatGPT Astra and ChatGPT Astra"
@@ -354,6 +431,56 @@ mod tests {
         assert_eq!(
             many.validate(),
             Err(SettingsError::TooManyWords(MAX_VOCABULARY + 1))
+        );
+    }
+
+    #[test]
+    fn default_pack_on_feeds_hotwords_and_post_ctx_and_round_trips() {
+        assert!(Settings::default().default_pack_on);
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = Settings {
+            vocabulary: vec!["MyCustomTool".into(), "chatgpt".into()],
+            dictionary: vec![DictEntry {
+                from: "cloud".into(),
+                to: "MyCloud".into(),
+                require_nearby: vec![],
+            }],
+            default_pack_on: true,
+            ..Settings::default()
+        };
+        s.save(dir.path()).unwrap();
+        assert_eq!(Settings::load(dir.path()), s);
+
+        let off = Settings {
+            default_pack_on: false,
+            ..s.clone()
+        };
+        off.save(dir.path()).unwrap();
+        assert!(!Settings::load(dir.path()).default_pack_on);
+
+        // User entries appear first, built-in pack is appended and deduplicated.
+        let hw = s.hotwords();
+        assert_eq!(hw[0], "MyCustomTool");
+        assert_eq!(hw[1], "chatgpt");
+        assert_eq!(hw[2], "MyCloud");
+        assert!(hw.iter().any(|h| h == "DeepSeek Flash"));
+        assert!(hw.iter().any(|h| h == "NVIDIA"));
+        assert_eq!(
+            hw.iter()
+                .filter(|h| h.eq_ignore_ascii_case("chatgpt"))
+                .count(),
+            1
+        );
+
+        let ctx = s.post_ctx();
+        assert!(ctx.vocabulary.iter().any(|v| v == "DeepSeek Flash"));
+        assert!(ctx.context_rules.iter().any(|r| r.from == "pokemon"));
+        // User rule for "cloud" shadows default "cloud" -> "Claude".
+        assert!(!ctx.context_rules.iter().any(|r| r.from == "cloud"));
+        assert_eq!(
+            crate::postprocess::run_pipeline("ask the cloud model", &ctx),
+            "ask the MyCloud model"
         );
     }
 

@@ -10,6 +10,7 @@
 //! release → text stays fast however long you spoke.
 
 use std::ops::Range;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
@@ -21,8 +22,22 @@ use crate::controller::DictationState;
 use crate::engine::models;
 use crate::engine::sherpa::{DecodeOptions, SherpaEngine};
 use crate::engine::{AudioClip, EngineCtx, SttEngine, Word};
+use crate::hotkey::ll_hook::USER_KEY_SEQ;
 use crate::ipc::{events, AppState, ErrorEvent, MicLevel, StateChanged, TranscriptReady};
 use crate::vad::silero::Segmenter;
+
+/// The window the user is typing in, as a raw handle. 0 when it cannot be read (or off Windows).
+#[cfg(windows)]
+fn foreground_hwnd() -> usize {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    unsafe { GetForegroundWindow().0 as usize }
+}
+
+/// Off Windows there is no foreground window, so the reset never triggers.
+#[cfg(not(windows))]
+fn foreground_hwnd() -> usize {
+    0
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerCmd {
@@ -102,6 +117,10 @@ struct Session {
     last_speech: Instant,
     started: Instant,
     peak_db: f32,
+    /// Last seen user key-press counter (T17): a change means the user typed something.
+    last_key_seq: u64,
+    /// Last seen foreground window handle (T17): a change means the user moved to another field.
+    last_hwnd: usize,
 }
 
 struct Worker {
@@ -261,6 +280,8 @@ impl Worker {
             last_speech: Instant::now(),
             started: Instant::now(),
             peak_db: -100.0,
+            last_key_seq: USER_KEY_SEQ.load(Ordering::Relaxed),
+            last_hwnd: foreground_hwnd(),
         });
         // Loading can take a second the first time; audio keeps buffering in the mic ring meanwhile.
         if let Err(e) = self.ensure_engine() {
@@ -497,15 +518,36 @@ impl Worker {
 
     /// Type committed words that aren't in the window yet. Returns Ok(true) if something was typed.
     /// `at_end`: the recording is over, so wait for the hotkey to be let go and add the trailing space.
+    /// Drops the held-back punctuation when the user typed something or moved to another window
+    /// since the last typed chunk, so the next sentence never starts with a "." (T17).
+    fn reset_sentence_if_user_moved(&mut self) {
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        let key_seq = USER_KEY_SEQ.load(Ordering::Relaxed);
+        let hwnd = foreground_hwnd();
+        let moved = key_seq != s.last_key_seq || (hwnd != 0 && hwnd != s.last_hwnd);
+        s.last_key_seq = key_seq;
+        s.last_hwnd = hwnd;
+        if moved && s.typed > 0 {
+            s.live.discard_pending_punct();
+        }
+    }
+
     fn type_pending(&mut self, at_end: bool) -> anyhow::Result<bool> {
         let settings = self.settings();
+        // The user typed, pressed Enter or moved to another window: the next words start a new
+        // sentence, so a held-back "." must not land in front of them (T17).
+        self.reset_sentence_if_user_moved();
         let Some(s) = self.session.as_ref() else {
             return Ok(false);
         };
         // Post-processing runs per typed chunk, which is often mid-sentence (see T10 Questions).
         // Typed text is never taken back, so while talking, trailing words that may start a
         // longer dictionary entry (" Chat" when "GPT" may come next) wait for the next words.
-        let ctx = settings.post_ctx();
+        let mut ctx = settings.post_ctx();
+        // Only the end of the utterance decides about the trailing period (T17).
+        ctx.at_end = at_end;
         let pending = &s.live.text[s.typed..];
         let cut = if at_end {
             pending.len()
@@ -830,20 +872,131 @@ pub struct SegmentCommitter {
     committed_ms: Option<u32>,
 }
 
-/// Letter alignment is trusted when its cut is this close to where the committed text ends
-/// in time. Word times move ~0.1–0.2 s between decodes; one repeated phrase is 1.5 s or more.
+/// Letter alignment is trusted when its cut agrees this closely with where the committed text
+/// ends in time. Word times move ~0.1–0.3 s between decodes (the last word before a pause can
+/// stretch more, so start times are compared); one repeated phrase is 1.5 s or more.
 const CUT_TOLERANCE_MS: u32 = 500;
 
-/// Where the cut before word `j` is in time: the end of word `j - 1`.
-fn boundary_ms(words: &[Word], j: usize) -> u32 {
-    j.checked_sub(1).map_or(0, |i| words[i].end_ms)
+/// Whether cutting before word `j` fits committed text that ends at `ms`: the last committed
+/// word starts before then, and the next word does not start well before then.
+fn cut_fits(words: &[Word], j: usize, ms: u32) -> bool {
+    let last_ok = j == 0 || words[j - 1].start_ms < ms + CUT_TOLERANCE_MS;
+    let next_ok = words
+        .get(j)
+        .is_none_or(|w| w.start_ms + CUT_TOLERANCE_MS > ms);
+    last_ok && next_ok
 }
 
-/// The cut whose time is nearest `ms`.
+/// The cut after the last few committed words, found by letters anywhere in the decode, and
+/// among equally good matches the one nearest `ms` in time. Used when the plain alignment does
+/// not fit the time: the model dropped or garbled the context at the start of the window, so
+/// only the end of the committed text can be matched, and in repeated phrases time tells which
+/// repeat is the right one.
+fn tail_cut(committed: &[String], words: &[Word], ms: u32) -> Option<usize> {
+    // The longest tail that matches well: a decode that dropped the context may hold only the
+    // last committed word.
+    (1..=TAIL_WORDS)
+        .rev()
+        .find_map(|k| tail_cut_k(committed, k, words, ms))
+}
+
+fn tail_cut_k(committed: &[String], k: usize, words: &[Word], ms: u32) -> Option<usize> {
+    let tail: Vec<char> = committed
+        .iter()
+        .skip(committed.len().saturating_sub(k))
+        .flat_map(|w| key_word(w))
+        .collect();
+    let mut wc: Vec<char> = Vec::new();
+    let mut bounds = vec![0];
+    for w in words {
+        wc.extend(key_word(&w.text));
+        bounds.push(wc.len());
+    }
+    // row[x] = edit distance between tail[..i] and the best wc[s..x] (free start s).
+    let mut row: Vec<usize> = vec![0; wc.len() + 1];
+    for (i, ci) in tail.iter().enumerate() {
+        let mut next = Vec::with_capacity(wc.len() + 1);
+        next.push(i + 1);
+        for (x, wx) in wc.iter().enumerate() {
+            let sub = row[x] + usize::from(ci != wx);
+            next.push(sub.min(row[x + 1] + 1).min(next[x] + 1));
+        }
+        row = next;
+    }
+    let at = |j: usize| j.checked_sub(1).map_or(0, |i| words[i].end_ms);
+    // Within a second of where the committed text ended: the same phrase said again later is
+    // a perfect letter match too.
+    let j = (0..=words.len())
+        .filter(|&j| at(j).abs_diff(ms) <= 1000)
+        .min_by_key(|&j| row[bounds[j]] * 4 + (at(j).abs_diff(ms) / 250) as usize)?;
+    // A poor match means the committed words are not in this decode at all.
+    (row[bounds[j]] * 4 <= tail.len()).then_some(j)
+}
+
+/// The cut by time alone: words whose middle is before the committed text ended are committed.
 fn time_cut(words: &[Word], ms: u32) -> usize {
-    (0..=words.len())
-        .min_by_key(|&j| boundary_ms(words, j).abs_diff(ms))
-        .unwrap_or(0)
+    words
+        .iter()
+        .take_while(|w| (w.start_ms + w.end_ms) / 2 < ms)
+        .count()
+}
+
+/// How many committed words `tail_cut` matches.
+const TAIL_WORDS: usize = 3;
+
+/// A word that can be part of a spoken number ("5.5", "five", "point", "twenty").
+fn is_number_word(w: &str) -> bool {
+    const WORDS: [&str; 32] = [
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+        "twenty",
+        "thirty",
+        "forty",
+        "fifty",
+        "sixty",
+        "seventy",
+        "eighty",
+        "ninety",
+        "hundred",
+        "thousand",
+        "million",
+        "point",
+    ];
+    let n = norm_word(w);
+    !n.is_empty() && (n.chars().any(|c| c.is_ascii_digit()) || WORDS.contains(&n.as_str()))
+}
+
+/// Stable words, less a trailing run of number words: a number still being said changes
+/// spelling between decodes ("five point" → "5.5") and is only formatted ("five point five"
+/// → "5.5") when it reaches the formatter whole. It is committed once a word follows it.
+fn without_open_number(words: &mut Vec<String>, newest: &[&str], end: usize) {
+    if newest.get(end).is_some_and(|w| !is_number_word(w)) {
+        return;
+    }
+    while words
+        .last()
+        .is_some_and(|w| is_number_word(w) && trailing_punct(w).is_empty())
+    {
+        words.pop();
+    }
 }
 
 impl SegmentCommitter {
@@ -856,14 +1009,22 @@ impl SegmentCommitter {
         let (j, suffix) = align(&self.committed, n);
         match self.committed_ms {
             Some(ms) if !self.committed.is_empty() && words.len() == n.len() => {
-                if boundary_ms(words, j).abs_diff(ms) <= CUT_TOLERANCE_MS {
+                if cut_fits(words, j, ms) {
                     return (j, suffix);
                 }
-                let jt = time_cut(words, ms);
+                let jt =
+                    tail_cut(&self.committed, words, ms).unwrap_or_else(|| time_cut(words, ms));
                 tracing::debug!(letters = j, time = jt, "commit cut by time");
                 #[cfg(test)]
                 if std::env::var("FV_TRACE").is_ok() {
-                    println!("        cut by time: letters {j}, time {jt} ({ms} ms) in {n:?}");
+                    println!(
+                        "        cut by time: letters {j}, now {jt} ({ms} ms) tail {:?} in {:?}",
+                        tail_cut(&self.committed, words, ms),
+                        words
+                            .iter()
+                            .map(|w| (w.text.as_str(), w.start_ms, w.end_ms))
+                            .collect::<Vec<_>>()
+                    );
                 }
                 (jt, String::new())
             }
@@ -900,6 +1061,8 @@ impl SegmentCommitter {
                 .count();
             stable.words.truncate(ok);
         }
+        let stable_end = nf + stable.words.len();
+        without_open_number(&mut stable.words, &n, stable_end);
         if !stable.suffix.is_empty() {
             if let Some(last) = self.committed.last_mut() {
                 *last = n[nf - 1].to_string();
@@ -947,6 +1110,16 @@ impl SegmentCommitter {
     /// How `n` and the previous decode spell the last committed word.
     fn before_words(&self, n: &[&str], words: &[Word]) -> Commit {
         let p: Vec<&str> = self.newest.split_whitespace().collect();
+        #[cfg(test)]
+        if std::env::var("FV_DEBUG_COMMIT").is_ok() {
+            eprintln!(
+                "DBG bw n={:?} p={:?} cut_n={} cut_p={}",
+                n,
+                p,
+                self.cut(n, words).0,
+                self.cut(&p, &self.newest_words).0
+            );
+        }
         let at = |ws: &[&str], times: &[Word]| {
             self.cut(ws, times)
                 .0
@@ -1042,6 +1215,12 @@ impl Live {
         self.done_until
     }
 
+    /// Drops the held-back punctuation after the user typed, pressed Enter or moved to another
+    /// window: the next spoken words start a new sentence and must not begin with a "." (T17).
+    pub fn discard_pending_punct(&mut self) {
+        self.pending_punct.clear();
+    }
+
     /// Words being decoded that are not committed yet.
     pub fn preview(&self) -> String {
         self.seg.preview()
@@ -1079,7 +1258,10 @@ impl Live {
         let (text, words) = decode(&win);
         // An opening breath or click decoded as lone punctuation (e.g. "." or ". ?") is not
         // speech; ignore it so it never seeds commit state or context.
-        if self.text.is_empty() && !text.chars().any(char::is_alphanumeric) {
+        // An opening breath or click decoded as lone punctuation (e.g. "." or ". ?") is not
+        // speech; ignore it so it never seeds commit state or context. This holds mid-session
+        // too (T17): a breath between two sentences must not type " ." into the text.
+        if !text.chars().any(char::is_alphanumeric) {
             return false;
         }
         let before = self.seg.preview();
@@ -1125,7 +1307,9 @@ impl Live {
         }
         let win = self.window(audio, from, range.end);
         let (text, words) = decode(&win);
-        if self.text.is_empty() && !text.chars().any(char::is_alphanumeric) {
+        // A segment that decoded to lone punctuation (a breath, a click) is not speech. Skip it
+        // even mid-session (T17), so a pause never types " ." into the text.
+        if !text.chars().any(char::is_alphanumeric) {
             self.done_until = self.done_until.max(range.end);
             return;
         }
@@ -1152,29 +1336,31 @@ impl Live {
             before,
             before_prev,
         } = commit;
-        // A decode of a breath or a click can be just "." – never start the text with that.
-        if self.text.is_empty() && suffix.is_empty() {
+        // A decode of a breath or a click can be just "." – never type that as a word, at any
+        // point in the session (T17). A lone "." would otherwise land as " ." mid-sentence.
+        if suffix.is_empty() {
             words.retain(|w| w.chars().any(char::is_alphanumeric));
         }
-        if suffix.is_empty() && words.is_empty() {
-            return;
-        }
+        // Settle the held-back punctuation first, even when this decode adds no new words: the
+        // decode still knows whether the last committed word ended a sentence ("left." vs "left").
+        // Waiting for the next decode would judge an older mark against a newer spelling and put
+        // a false full stop in the middle of a sentence (T17).
         let held = std::mem::take(&mut self.pending_punct);
-        // A held-back mark stays unless both recent decodes leave it out (punctuation flickers
-        // between decodes); if the word went on ("chat" → "ChatGPT") it was not an end at all.
         if !held.is_empty() && suffix.is_empty() {
-            let p = match (before.as_deref(), before_prev.as_deref()) {
-                (None, None) => held.as_str(),
-                (a, b) => [a, b]
-                    .into_iter()
-                    .flatten()
-                    .map(trailing_punct)
-                    .find(|p| !p.is_empty())
-                    .unwrap_or(""),
+            let p = match before.as_deref() {
+                // The newest decode of the last committed word decides: it heard the words that
+                // came after the pause. A period there is real; no period means the sentence went
+                // on ("so my model is." → "so my model is FreeVoice").
+                Some(b) => trailing_punct(b),
+                // No overlap with this decode: fall back to the older view.
+                None => before_prev.as_deref().map(trailing_punct).unwrap_or(""),
             };
             if !self.text.is_empty() {
                 self.text.push_str(p);
             }
+        }
+        if suffix.is_empty() && words.is_empty() {
+            return;
         }
         // A new sentence starts with a capital, whichever decode the full stop came from.
         if suffix.is_empty() && self.text.ends_with(['.', '?', '!']) {
@@ -1278,8 +1464,12 @@ mod tests {
         };
         let run = |t: &str| crate::postprocess::run_pipeline(t, &ctx);
         assert_eq!(run(" chat GPT is"), " ChatGPT is");
-        assert_eq!(run(". Then we"), ". Then we");
+        // A stray leading period from a pause is dropped (T17).
+        assert_eq!(run(". Then we"), "Then we");
         assert_eq!(run(" left"), " left");
+        // numbers reach the formatter whole (see `without_open_number`)
+        let fmt = crate::postprocess::run_pipeline(" opus five point five I", &Default::default());
+        assert_eq!(fmt, " opus 5.5 I");
     }
 
     #[test]
@@ -1616,32 +1806,130 @@ mod tests {
     #[test]
     fn segment_committer_moves_long_window() {
         let mut seg = SegmentCommitter::default();
-        let text = "one two three four five six";
+        let text = "alpha bravo charlie delta echo fox";
         let ws = timed(&[
-            ("one", 200, 500),
-            ("two", 600, 900),
-            ("three", 1300, 1600),
-            ("four", 2100, 2500),
-            ("five", 2600, 3500),
-            ("six", 4800, 5200),
+            ("alpha", 200, 500),
+            ("bravo", 600, 900),
+            ("charlie", 1300, 1600),
+            ("delta", 2100, 2500),
+            ("echo", 2600, 3500),
+            ("fox", 4800, 5200),
         ]);
         let (c, cut) = seg.partial(text, &ws, 5500, 0);
         assert_eq!((c.words, cut), (vec![], None));
-        // second agreeing decode commits one..five and moves the window into the pause before "three"
+        // second agreeing decode commits alpha..echo and moves the window into the pause before "charlie"
         let (c, cut) = seg.partial(text, &ws, 5800, 0);
-        assert_eq!(c.words, w(&["one", "two", "three", "four", "five"]));
+        assert_eq!(c.words, w(&["alpha", "bravo", "charlie", "delta", "echo"]));
         assert_eq!(cut, Some(1100));
-        assert_eq!(seg.preview(), "six");
-        // the next decode starts at "three"; only the words after the context are new
-        let (c, cut) = seg.partial("three four five six seven eight", &[], 3000, 0);
-        assert_eq!((c.words, cut), (w(&["six"]), None));
+        assert_eq!(seg.preview(), "fox");
+        // the next decode starts at "charlie"; only the words after the context are new
+        let (c, cut) = seg.partial("charlie delta echo fox golf hotel", &[], 3000, 0);
+        assert_eq!((c.words, cut), (w(&["fox"]), None));
         // the final decode of the window types only the rest
         assert_eq!(
-            seg.finish("Three, four, five, six, seven, eight.", &[])
+            seg.finish("Charlie, delta, echo, fox, golf, hotel.", &[])
                 .0
                 .words,
-            w(&["seven,", "eight."])
+            w(&["golf,", "hotel."])
         );
+    }
+
+    /// The user's report: "I said Opus 5.5" said again and again came out with phrases typed
+    /// twice ("I say it I say it say it …"). Decodes of a window that starts with context drop
+    /// or garble those context words, and repeated phrases make letters line up a phrase off.
+    #[test]
+    fn repeated_phrases_are_typed_once() {
+        // After a pause: the context "I said opus 5.5." is committed and ends at 1500 ms.
+        let mut seg = SegmentCommitter::default();
+        let ctx = timed(&[
+            ("I", 100, 200),
+            ("said", 200, 400),
+            ("opus", 500, 800),
+            ("5.5.", 900, 1500),
+        ]);
+        seg.finish("I said opus 5.5.", &ctx);
+        // 1) the model drops the context: every word is new speech, none was typed yet
+        let rep = timed(&[
+            ("I", 2300, 2400),
+            ("said", 2400, 2600),
+            ("opus", 2700, 3000),
+            ("5.5", 3100, 3600),
+        ]);
+        let mut typed = Vec::new();
+        for _ in 0..2 {
+            let (c, _) = seg.partial("I said opus 5.5", &rep, 4000, 0);
+            typed.extend(c.words);
+        }
+        assert_eq!(typed, w(&["I", "said", "opus"]));
+        // 2) the next decode has the context again, spelling the number as words
+        let both = timed(&[
+            ("I", 100, 200),
+            ("said", 200, 400),
+            ("opus", 500, 800),
+            ("five", 900, 1100),
+            ("point", 1100, 1300),
+            ("five.", 1300, 1500),
+            ("I", 2300, 2400),
+            ("said", 2400, 2600),
+            ("opus", 2700, 3000),
+            ("five", 3100, 3300),
+            ("point", 3300, 3500),
+            ("five", 3500, 3600),
+            ("I", 4300, 4400),
+        ]);
+        let text = "I said opus five point five. I said opus five point five I";
+        let mut typed = Vec::new();
+        for _ in 0..2 {
+            let (c, _) = seg.partial(text, &both, 4600, 0);
+            typed.extend(c.words);
+        }
+        assert_eq!(typed, w(&["five", "point", "five"]));
+        // 3) a decode that drops the context and garbles the start: time keeps the place
+        let garbled = timed(&[
+            ("Point", 1100, 1300),
+            ("five.", 1300, 1500),
+            ("I", 2300, 2400),
+            ("said", 2400, 2600),
+            ("opus", 2700, 3000),
+            ("five", 3100, 3300),
+            ("point", 3300, 3500),
+            ("five", 3500, 3600),
+            ("I", 4300, 4400),
+            ("said", 4400, 4600),
+            ("opus", 4700, 4900),
+        ]);
+        let text = "Point five. I said opus five point five I said opus";
+        let mut typed = Vec::new();
+        for _ in 0..2 {
+            let (c, _) = seg.partial(text, &garbled, 5000, 0);
+            typed.extend(c.words);
+        }
+        assert_eq!(typed, w(&["I", "said"]));
+    }
+
+    #[test]
+    fn numbers_commit_once_a_word_follows() {
+        let mut seg = SegmentCommitter::default();
+        // (decode, words committed by it)
+        let steps: &[(&str, &[&str])] = &[
+            ("I said opus five point", &[]),
+            ("I said opus five point five", &["I", "said", "opus"]),
+            // the newest decode has a word after the number: the number is complete
+            ("I said opus five point five I", &["five", "point", "five"]),
+            ("I said opus five point five I said", &["I"]),
+        ];
+        for (decode, want) in steps {
+            let (c, _) = seg.partial(decode, &[], 0, 0);
+            assert_eq!(c.words, w(want), "{decode}");
+        }
+        assert!(is_number_word("5.5,"));
+        assert!(is_number_word("Twenty"));
+        assert!(!is_number_word("Opus"));
+        // a number ending a sentence is closed by its full stop
+        let mut seg = SegmentCommitter::default();
+        seg.partial("it costs 5.", &[], 0, 0);
+        let (c, _) = seg.partial("it costs 5. Then", &[], 0, 0);
+        assert_eq!(c.words, w(&["it", "costs", "5."]));
     }
 
     /// A scripted decoder: returns `text` with evenly spaced word times over the window.
@@ -1785,7 +2073,7 @@ mod tests {
             &audio[..sec * 8],
             sec * 6,
             sec + 4000,
-            fake("Then we left."),
+            fake_ctx("Astra is great. Then we left.", 3, ctx_ms),
         );
         live.speech(sec * 9);
         let ctx_ms = (live.ctx.len() / SAMPLES_PER_MS) as u32;
@@ -1832,7 +2120,7 @@ mod tests {
     }
 
     fn read_wav_path(wav: &std::path::Path) -> Vec<f32> {
-        let bytes = std::fs::read(&wav).unwrap();
+        let bytes = std::fs::read(wav).unwrap();
         let pos = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
         bytes[pos..]
             .as_chunks::<2>()

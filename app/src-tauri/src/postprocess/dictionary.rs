@@ -4,7 +4,12 @@
 //! `from = "ChatGPT"` also fixes "chat GPT", "Chat G P T" and "chatgpt". That is how a "My words"
 //! term works: it is the entry (term → term). The longest match wins. Punctuation before the first
 //! and after the last matched word is kept ("chat GPT," → "ChatGPT,"). A word with punctuation
-//! inside a match ends it ("chat. GPT" is two sentences, not "ChatGPT").
+//! inside a match ends it ("chat. GPT" is two sentences, not "ChatGPT"). Text inside backticks
+//! (`` `...` ``) is never touched.
+
+use std::collections::{HashMap, HashSet};
+
+use super::{is_wrap, mask_backticks, tokenize, ContextRule, Tok};
 
 /// Longest run of words one entry may match: an entry's own word count plus this, so spelled-out
 /// letters ("G P T") still fit.
@@ -18,105 +23,88 @@ struct Rule {
     max_words: usize,
 }
 
-fn key_of(s: &str) -> String {
+/// Pre-indexed rule set for O(1) exact and prefix lookup per token.
+struct Compiled {
+    rules: Vec<Rule>,
+    /// Maps normalized key -> index of the first rule with that key (earlier rules win).
+    exact: HashMap<String, usize>,
+    /// All proper prefixes of all rule keys (used to continue searching for a longer match).
+    prefixes: HashSet<String>,
+    max_words: usize,
+}
+
+pub(crate) fn key_of(s: &str) -> String {
     s.split_whitespace().collect::<String>().to_lowercase()
 }
 
-fn compile(dict: &[(String, String)]) -> Vec<Rule> {
-    dict.iter()
-        .filter_map(|(from, to)| {
-            let key = key_of(from);
-            (!key.is_empty() && !to.trim().is_empty()).then(|| Rule {
-                key,
-                to: to.trim().to_string(),
-                max_words: from.split_whitespace().count() + EXTRA_WORDS,
-            })
-        })
-        .collect()
-}
+fn compile_iter<'a>(dict: impl Iterator<Item = (&'a str, &'a str)>) -> Compiled {
+    let mut rules = Vec::new();
+    let mut exact = HashMap::new();
+    let mut prefixes = HashSet::new();
+    let mut max_words = 0usize;
 
-/// One word of the text: leading punctuation, core, trailing punctuation, and the whitespace that
-/// followed it.
-#[derive(Debug, Clone, Copy)]
-struct Tok<'a> {
-    lead: &'a str,
-    core: &'a str,
-    trail: &'a str,
-    space: &'a str,
-}
-
-/// Characters that may wrap a word without being part of it.
-fn is_wrap(c: char) -> bool {
-    matches!(
-        c,
-        '.' | ','
-            | '!'
-            | '?'
-            | ';'
-            | ':'
-            | '"'
-            | '\''
-            | '('
-            | ')'
-            | '['
-            | ']'
-            | '“'
-            | '”'
-            | '‘'
-            | '’'
-    )
-}
-
-fn tokenize(text: &str) -> (&str, Vec<Tok<'_>>) {
-    let start = text.len() - text.trim_start().len();
-    let lead_ws = &text[..start];
-    let mut toks = Vec::new();
-    let mut rest = &text[start..];
-    while !rest.is_empty() {
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let word = &rest[..end];
-        let after = &rest[end..];
-        let ws_end = after.len() - after.trim_start().len();
-        let space = &after[..ws_end];
-        rest = &after[ws_end..];
-        let core_start = word.len() - word.trim_start_matches(is_wrap).len();
-        let core_end = word.trim_end_matches(is_wrap).len().max(core_start);
-        toks.push(Tok {
-            lead: &word[..core_start],
-            core: &word[core_start..core_end],
-            trail: &word[core_end..],
-            space,
+    for (from, to) in dict {
+        let key = key_of(from);
+        let to_trimmed = to.trim();
+        if key.is_empty() || to_trimmed.is_empty() {
+            continue;
+        }
+        let mw = from.split_whitespace().count() + EXTRA_WORDS;
+        max_words = max_words.max(mw);
+        let idx = rules.len();
+        rules.push(Rule {
+            key: key.clone(),
+            to: to_trimmed.to_string(),
+            max_words: mw,
         });
+        exact.entry(key.clone()).or_insert(idx);
+        for (byte_idx, ch) in key.char_indices() {
+            let next_end = byte_idx + ch.len_utf8();
+            if next_end < key.len() {
+                prefixes.insert(key[..next_end].to_string());
+            }
+        }
     }
-    (lead_ws, toks)
+
+    Compiled {
+        rules,
+        exact,
+        prefixes,
+        max_words,
+    }
+}
+
+fn compile(dict: &[(String, String)]) -> Compiled {
+    compile_iter(dict.iter().map(|(f, t)| (f.as_str(), t.as_str())))
 }
 
 /// The rule matching words `toks[i..i + n]` with the largest `n`, as (rule, n).
-fn best_match<'r>(toks: &[Tok], i: usize, rules: &'r [Rule]) -> Option<(&'r Rule, usize)> {
+fn best_match<'r>(toks: &[Tok], i: usize, compiled: &'r Compiled) -> Option<(&'r Rule, usize)> {
     let mut best: Option<(&Rule, usize)> = None;
     let mut joined = String::new();
-    let limit = rules.iter().map(|r| r.max_words).max().unwrap_or(0);
-    for n in 1..=limit.min(toks.len() - i) {
+    let max_n = compiled.max_words.min(toks.len() - i);
+    for n in 1..=max_n {
         let t = &toks[i + n - 1];
         // inner words must not carry punctuation: it would be lost or mean a sentence break
         if t.core.is_empty() || (n > 1 && !t.lead.is_empty()) {
             break;
         }
         joined.push_str(&t.core.to_lowercase());
-        if let Some(r) = rules.iter().find(|r| r.key == joined && n <= r.max_words) {
-            best = Some((r, n));
+        if let Some(&idx) = compiled.exact.get(&joined) {
+            let r = &compiled.rules[idx];
+            if n <= r.max_words {
+                best = Some((r, n));
+            }
         }
-        if !t.trail.is_empty() || !rules.iter().any(|r| r.key.starts_with(&joined)) {
+        if !t.trail.is_empty() || !compiled.prefixes.contains(&joined) {
             break;
         }
     }
     best
 }
 
-/// Applies the dictionary to `text`. Text with no match comes back unchanged.
-pub fn apply(text: &str, dict: &[(String, String)]) -> String {
-    let rules = compile(dict);
-    if rules.is_empty() {
+fn apply_compiled(text: &str, compiled: &Compiled) -> String {
+    if compiled.rules.is_empty() {
         return text.to_string();
     }
     let (lead_ws, toks) = tokenize(text);
@@ -124,7 +112,7 @@ pub fn apply(text: &str, dict: &[(String, String)]) -> String {
     out.push_str(lead_ws);
     let mut i = 0;
     while i < toks.len() {
-        match best_match(&toks, i, &rules) {
+        match best_match(&toks, i, compiled) {
             Some((rule, n)) => {
                 let last = &toks[i + n - 1];
                 out.push_str(toks[i].lead);
@@ -146,16 +134,76 @@ pub fn apply(text: &str, dict: &[(String, String)]) -> String {
     out
 }
 
+/// Applies the dictionary to `text`. Text inside backticks and text with no match comes back
+/// unchanged.
+pub fn apply(text: &str, dict: &[(String, String)]) -> String {
+    if dict.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    let compiled = compile(dict);
+    if compiled.rules.is_empty() {
+        return text.to_string();
+    }
+    let masked = mask_backticks(text);
+    let applied = apply_compiled(&masked.text, &compiled);
+    masked.restore(&applied)
+}
+
+fn collect_words(text: &str, out: &mut HashSet<String>) {
+    for raw in text.split_whitespace() {
+        let trimmed = raw.trim_matches(is_wrap);
+        if !trimmed.is_empty() {
+            out.insert(trimmed.to_lowercase());
+        }
+    }
+}
+
+/// Applies context-gated rules to `text`. A rule is active if `require_nearby` is empty or any
+/// word in `require_nearby` matches (case-insensitive whole word, stripping outer punctuation)
+/// any word in `text` or `prev_text`. Text inside backticks is never touched and does not trigger
+/// nearby checks.
+pub fn apply_context(text: &str, rules: &[ContextRule], prev_text: Option<&str>) -> String {
+    if rules.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    let masked = mask_backticks(text);
+    let mut nearby = HashSet::new();
+    collect_words(&masked.text, &mut nearby);
+    if let Some(prev) = prev_text {
+        let masked_prev = mask_backticks(prev);
+        collect_words(&masked_prev.text, &mut nearby);
+    }
+    let active = compile_iter(
+        rules
+            .iter()
+            .filter(|r| {
+                r.require_nearby.is_empty()
+                    || r.require_nearby
+                        .iter()
+                        .any(|w| nearby.contains(&w.trim().to_lowercase()))
+            })
+            .map(|r| (r.from.as_str(), r.to.as_str())),
+    );
+    if active.rules.is_empty() {
+        return text.to_string();
+    }
+    let applied = apply_compiled(&masked.text, &active);
+    masked.restore(&applied)
+}
+
 /// Byte offset in `text` where a tail starts that may be the beginning of a longer dictionary
 /// match (" Chat" when "ChatGPT" is an entry and "GPT" may come next), or `text.len()` if none.
 /// The tail includes the whitespace before it, so the held words keep their leading space.
 /// Live typing can hold that tail back until the next words arrive, because typed text is never
-/// taken back. Only the last few words are checked; a tail ending in punctuation or shorter than
-/// three letters is never held.
+/// taken back. Only the last few words are checked; a tail ending in punctuation, inside an open
+/// backtick span, or shorter than three letters is never held.
 pub fn open_tail(text: &str, dict: &[(String, String)]) -> usize {
-    let rules = compile(dict);
+    if text.bytes().filter(|&b| b == b'`').count() % 2 == 1 {
+        return text.len();
+    }
+    let compiled = compile(dict);
     let (_, toks) = tokenize(text);
-    if rules.is_empty() || toks.is_empty() || !toks[toks.len() - 1].trail.is_empty() {
+    if compiled.rules.is_empty() || toks.is_empty() || !toks[toks.len() - 1].trail.is_empty() {
         return text.len();
     }
     // byte offset of each token's start
@@ -165,8 +213,9 @@ pub fn open_tail(text: &str, dict: &[(String, String)]) -> usize {
         starts.push(pos);
         pos += t.lead.len() + t.core.len() + t.trail.len() + t.space.len();
     }
-    let limit = rules.iter().map(|r| r.max_words).max().unwrap_or(0);
-    let first = toks.len().saturating_sub(limit.saturating_sub(1));
+    let first = toks
+        .len()
+        .saturating_sub(compiled.max_words.saturating_sub(1));
     for i in first..toks.len() {
         let mut joined = String::new();
         let mut ok = true;
@@ -184,7 +233,7 @@ pub fn open_tail(text: &str, dict: &[(String, String)]) -> usize {
         // short words ("a", "as") start many terms; holding them back would only slow typing
         if ok
             && joined.chars().count() >= 3
-            && rules.iter().any(|r| {
+            && compiled.rules.iter().any(|r| {
                 r.key.len() > joined.len() && r.key.starts_with(&joined) && n < r.max_words
             })
         {
@@ -203,6 +252,14 @@ mod tests {
             .iter()
             .map(|(a, b)| (a.to_string(), b.to_string()))
             .collect()
+    }
+
+    fn rule(from: &str, to: &str, nearby: &[&str]) -> ContextRule {
+        ContextRule {
+            from: from.to_string(),
+            to: to.to_string(),
+            require_nearby: nearby.iter().map(|s| s.to_string()).collect(),
+        }
     }
 
     #[test]
@@ -251,9 +308,62 @@ mod tests {
             ("", ""),
             ("   ", "   "),
             ("no match here", "no match here"),
+            // backtick protection
+            (
+                "run `cloud code` in cloud code",
+                "run `cloud code` in Claude Code",
+            ),
+            ("use `pee npm` here", "use `pee npm` here"),
         ];
         for (input, want) in cases {
             assert_eq!(apply(input, &d), *want, "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn apply_context_table() {
+        let rules = vec![
+            rule("cloud", "Claude", &["opus", "sonnet", "model", "ai"]),
+            rule("cloud code", "Claude Code", &[]),
+            rule("pokemon", "Puku", &["model", "ai", "ide"]),
+            rule("tower", "Tauri", &["rust", "app", "webview2"]),
+            rule("byte", "Vite", &["react", "build", "frontend"]),
+            rule("jason", "JSON", &["api", "file", "config"]),
+        ];
+        let cases: &[(&str, Option<&str>, &str)] = &[
+            // gated rule stays inactive without nearby word
+            ("the cloud in the sky", None, "the cloud in the sky"),
+            // gated rule activates with nearby word in text
+            (
+                "cloud is my favorite AI model",
+                None,
+                "Claude is my favorite AI model",
+            ),
+            // punctuation around nearby word is stripped
+            ("Pokemon, model.", None, "Puku, model."),
+            // nearby word comes from prev_text
+            ("pokemon is fast", Some("Compare the AI"), "Puku is fast"),
+            ("tower works well", Some("Our Rust app"), "Tauri works well"),
+            ("tower is tall", Some("Look at that"), "tower is tall"),
+            ("byte dev server", Some("In React,"), "Vite dev server"),
+            ("jason is here", Some("parse the API"), "JSON is here"),
+            ("jason is here", None, "jason is here"),
+            // unconditional rule always fires and beats shorter rule
+            (
+                "open cloud code in the sky",
+                None,
+                "open Claude Code in the sky",
+            ),
+            // backticks are protected
+            ("check `cloud` model", None, "check `cloud` model"),
+            ("try `pokemon` model", None, "try `pokemon` model"),
+        ];
+        for (input, prev, want) in cases {
+            assert_eq!(
+                apply_context(input, &rules, *prev),
+                *want,
+                "input: {input:?}, prev: {prev:?}"
+            );
         }
     }
 
@@ -283,6 +393,7 @@ mod tests {
             ("use cloud code", ""),
             ("Chat ", "Chat "),
             ("I was as", ""),
+            ("run `Chat", ""),
             ("", ""),
         ];
         for (text, held) in cases {

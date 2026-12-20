@@ -145,6 +145,7 @@ export function Settings() {
 
       <section>
         <h2>My words</h2>
+        {checkbox("default_pack_on", "Built-in AI & developer vocabulary")}
         <label className="field">
           Names and terms to spell exactly like this, one per line (e.g. ChatGPT, Astra)
           <textarea

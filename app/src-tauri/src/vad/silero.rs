@@ -15,8 +15,10 @@ pub struct Segmenter {
     vad: VoiceActivityDetector,
 }
 
-/// Silence (seconds) that ends a segment.
-pub const MIN_SILENCE_S: f32 = 0.35;
+/// Silence (seconds) that ends a segment. A thinking pause is usually longer than this, so a
+/// short break no longer splits one sentence into two (and no longer triggers the engine's
+/// end-of-clip period) (T17).
+pub const MIN_SILENCE_S: f32 = 0.60;
 /// Segments longer than this are cut, so no single decode gets slow.
 pub const MAX_SEGMENT_S: f32 = 20.0;
 
