@@ -129,6 +129,16 @@ export function Settings() {
       <section>
         <h2>Output</h2>
         <label className="field">
+          When to insert text
+          <select
+            value={settings.delivery_mode}
+            onChange={(e) => set("delivery_mode", e.target.value as SettingsT["delivery_mode"])}
+          >
+            <option value="live">Live while speaking (default)</option>
+            <option value="paste_on_stop">When finished speaking (most accurate)</option>
+          </select>
+        </label>
+        <label className="field">
           Insert text by
           <select
             value={settings.insert_mode}

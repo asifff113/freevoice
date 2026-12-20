@@ -35,6 +35,18 @@ pub struct DictEntry {
     pub require_nearby: Vec<String>,
 }
 
+/// When dictated text goes into the focused window (T09-v2). Live is the default: the owner
+/// chose live typing on 2026-12-20 (context/DECISIONS.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryMode {
+    /// Type committed words live into the focused window while speaking.
+    #[default]
+    Live,
+    /// Transcribe segments in the background and paste the cleaned text on stop (most accurate).
+    PasteOnStop,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -52,6 +64,8 @@ pub struct Settings {
     /// Unload the speech model after this many idle minutes (0 = never).
     pub unload_after_minutes: u32,
     pub insert_mode: InsertMode,
+    /// Type words while speaking (default) or paste everything once on stop.
+    pub delivery_mode: DeliveryMode,
     pub add_trailing_space: bool,
     /// "new line", "full stop", ...
     pub commands_on: bool,
@@ -80,6 +94,7 @@ impl Default for Settings {
             threads: 4,
             unload_after_minutes: 10,
             insert_mode: InsertMode::Paste,
+            delivery_mode: DeliveryMode::Live,
             add_trailing_space: true,
             commands_on: true,
             remove_fillers: true,
@@ -490,6 +505,38 @@ mod tests {
         assert_eq!(json["hotkey_mode"], "hold");
         assert_eq!(json["insert_mode"], "paste");
         assert_eq!(json["llm"]["provider"], "off");
+    }
+
+    #[test]
+    fn delivery_mode_defaults_to_live_and_round_trips() {
+        assert_eq!(Settings::default().delivery_mode, DeliveryMode::Live);
+        let json = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(json["delivery_mode"], "live");
+
+        // A settings file from before T09-v2 (no delivery_mode) loads as Live.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(FILE_NAME), r#"{"hotkey":"F9"}"#).unwrap();
+        assert_eq!(Settings::load(dir.path()).delivery_mode, DeliveryMode::Live);
+
+        for mode in [DeliveryMode::PasteOnStop, DeliveryMode::Live] {
+            let s = Settings {
+                delivery_mode: mode,
+                ..Settings::default()
+            };
+            s.save(dir.path()).unwrap();
+            assert_eq!(Settings::load(dir.path()).delivery_mode, mode);
+        }
+        let text = fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert!(text.contains(r#""delivery_mode": "live""#), "{text}");
+        fs::write(
+            dir.path().join(FILE_NAME),
+            r#"{"delivery_mode":"paste_on_stop"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Settings::load(dir.path()).delivery_mode,
+            DeliveryMode::PasteOnStop
+        );
     }
 
     #[test]

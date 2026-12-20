@@ -39,22 +39,23 @@ Open models to benchmark against the default (pick by results, not hype; leaderb
 The trick for speed is **segment-while-you-talk**: by the time you let go of the key, everything except the
 last few seconds is already transcribed. Release-to-text stays fast even for a two-minute prompt.
 
-**Two selectable delivery modes (`Settings.delivery_mode`, 2026-12-20):**
-1. **Precision Paste-on-Stop (`paste_on_stop`, default for vibe coding):** VAD-closed segments are decoded
+**Two selectable delivery modes (`Settings.delivery_mode`, 2026-12-20; `live` is the default, the owner's choice):**
+1. **Precision Paste-on-Stop (`paste_on_stop`, opt-in "When finished speaking (most accurate)"):** VAD-closed segments are decoded
    in the background at each pause (beam width 4 when hotwords exist) without freezing words every 250 ms.
    On stop (`POST_ROLL = 250 ms` on manual stop so trailing words like "Puku" are never clipped), the last
    segment is decoded, the complete transcript passes once through `postprocess::run_pipeline` (and optional
    AI cleanup), is saved to SQLite History first (Zero-Lost-Dictation guarantee), and is inserted in one shot.
-   `Esc` cancels cleanly with zero characters left in the editor, cutting word error rate roughly in half vs
-   live partial commits (~7% vs ~13–15% WER).
-2. **Live Stream (`live`):** words appear in the focused window while you speak. Parakeet is an offline model,
+   `Esc` cancels cleanly with zero characters left in the editor. (The "~7% vs ~13–15% WER" estimate is
+   replaced by measured bench numbers in `docs/tasks/T09-v2-delivery-modes.md` Done notes.)
+2. **Live Stream (`live`, default):** words appear in the focused window while you speak. Parakeet is an offline model,
    so the segment still being spoken is re-transcribed every 250 ms and words are committed with a stable prefix
    (LocalAgreement-2): a word is typed once two decodes in a row agree on it (the newest decode's last word
    always waits). When the VAD closes the segment it is decoded once more and only the words not typed yet go in.
    Decode time grows ~45 ms per second of audio, so the window of partial decodes is capped at ~5 s: it moves up
    to a committed word (cut in a pause, using token times), keeping ~2 s of committed audio as context across
    pauses; segment-end punctuation is held back until the next words confirm whether the sentence ended. Live
-   chunks are typed as `SendInput` key events (no clipboard). The overlay shows only a voice wave, no text.
+   chunks are typed as `SendInput` key events (no clipboard), each post-processed with the text already typed
+   in this sentence as `PostCtx::prev_text`. The overlay shows only a voice wave, no text.
 
 **Default hotkey: Win+Space** (user's choice). Windows normally uses Win+Space to switch keyboard layout, so
 FreeVoice swallows Space while Win is held. Win+Space stops switching layouts while FreeVoice runs;
@@ -109,7 +110,8 @@ freevoice/
   Hotwords = the user's "My words" (`Settings.vocabulary`, e.g. "ChatGPT", "Astra") + every dictionary `to`
   (`Settings::hotwords()`), passed per decode in `EngineCtx::hotwords` (per-stream in sherpa-onnx, no reload
   when the list changes). They need `modified_beam_search`, so the model loads with beam width 2 when the
-  user has any hotwords and with `greedy_search` (fastest) when not (`DecodeOptions::for_hotwords`).
+  user has any hotwords and with `greedy_search` (fastest) when not (`DecodeOptions::for_hotwords`);
+  paste-on-stop with hotwords uses beam width 4 (`dictation::beam_width`), since it decodes once per pause.
 - **postprocess**: An ordered list of pure functions `fn(&str, &PostCtx) -> String` (< 2 ms total), each tested on its own:
   1. `defaults` + `dictionary` + `phonetic`:
      - **Built-in Vibe-Coding Pack (`Settings.default_pack_on`, default `true`):** ~120 curated AI/developer hotwords
@@ -180,7 +182,7 @@ pub fn run_pipeline(raw: &str, ctx: &PostCtx) -> String;   // non-LLM steps, mus
 pub async fn run_llm(text: &str, cfg: &LlmConfig) -> anyhow::Result<String>;
 
 // settings.rs (delivery mode)
-pub enum DeliveryMode { PasteOnStop, Live }
+pub enum DeliveryMode { Live /* default */, PasteOnStop }   // serde: "live" | "paste_on_stop"
 
 // output/inserter.rs
 pub enum InsertMode { Paste, Type }

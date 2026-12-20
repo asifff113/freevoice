@@ -8,7 +8,13 @@ Newest first. Don't delete entries. If one changes, add a new entry and mark the
 - **Rejected:** Keeping orchestration state only inside one IDE's chat memory, or using Carbon High to hand-write every boilerplate UI component, table test, and CI YAML.
 - **Revisit if:** Never for `context/*`; adjust Helper model assignments if a lower-tier model repeatedly misses subtle concurrency or Win32 edge cases.
 
-## 2026-12-20: Default to Precision Paste-on-Stop (`paste_on_stop`) while keeping Live Stream (`live`) selectable
+## 2026-12-20: Live Stream (`live`) is the default delivery mode; Paste-on-Stop is opt-in
+
+- **Why:** The owner (Asif) chose live typing as their dictation experience: seeing words appear while speaking matters more to them than the accuracy gain of pasting once on stop. `DeliveryMode` uses `#[default] Live`, so settings files without the field load as `Live`. `PasteOnStop` stays selectable in Settings as "When finished speaking (most accurate)".
+- **Rejected:** `PasteOnStop` as the default (the entry below, now replaced).
+- **Revisit if:** The owner asks for it, or measured WER of `PasteOnStop` is far better on the owner's own daily use and they prefer it.
+
+## 2026-12-20: Default to Precision Paste-on-Stop (`paste_on_stop`) while keeping Live Stream (`live`) selectable (Replaced by 2026-12-20: Live is the default)
 
 - **Why:** Parakeet is an offline transducer. Re-decoding every 250 ms in `Live` mode freezes early word hypotheses (roughly 2x higher WER on multi-word technical terms), uses Beam-2 to protect frame pacing, and dirties the target editor if cancelled with `Esc`. Decoding VAD-closed segments in the background with Beam-4 hotwords + 250 ms `POST_ROLL` and running `postprocess::run_pipeline` once across the complete utterance on stop keeps stop-to-paste fast while drastically improving accuracy.
 - **Rejected:** Dropping `Live` mode completely (some users still want words appearing while speaking), or keeping `Live` as the only mode.

@@ -1,6 +1,6 @@
 [package]
 name = "freevoice"
-version = "0.1.2"
+version = "0.1.3"
 description = "FreeVoice: offline voice-to-text for Windows"
 authors = ["FreeVoice"]
 license = "GPL-3.0-only"

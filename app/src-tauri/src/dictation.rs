@@ -8,6 +8,11 @@
 //!
 //! Typed text is never taken back. On stop only the rest of the last segment is left to decode, so
 //! release → text stays fast however long you spoke.
+//!
+//! Delivery modes (T09-v2, `Settings::delivery_mode`): `Live` (default) works as above.
+//! `PasteOnStop` types nothing while recording: each VAD segment is decoded once when the pause
+//! comes (beam width 4 with hotwords, no 250 ms partials), and on stop the whole transcript goes
+//! through post-processing once and is inserted in one go. Esc then leaves nothing behind.
 
 use std::ops::Range;
 use std::sync::atomic::Ordering;
@@ -24,6 +29,8 @@ use crate::engine::sherpa::{DecodeOptions, SherpaEngine};
 use crate::engine::{AudioClip, EngineCtx, SttEngine, Word};
 use crate::hotkey::ll_hook::USER_KEY_SEQ;
 use crate::ipc::{events, AppState, ErrorEvent, MicLevel, StateChanged, TranscriptReady};
+use crate::postprocess::PostCtx;
+use crate::settings::DeliveryMode;
 use crate::vad::silero::Segmenter;
 
 /// The window the user is typing in, as a raw handle. 0 when it cannot be read (or off Windows).
@@ -71,8 +78,9 @@ const LEVEL_EVERY: usize = 512;
 const PRE_ROLL: usize = (TARGET_RATE as usize * 3) / 10;
 /// Extra audio around each VAD segment so word edges aren't clipped.
 const SEGMENT_PAD: usize = TARGET_RATE as usize / 4;
-/// Audio still captured after the key is released (the last syllable may still be in the device buffer).
-const POST_ROLL: Duration = Duration::from_millis(80);
+/// Audio still captured after the key is released on a manual stop (the last syllable may still be
+/// in the device buffer). 80 ms clipped trailing words ("Puku" → "Pokemon"), T09-v2.
+const POST_ROLL: Duration = Duration::from_millis(250);
 /// Default `LiveTuning::lookback_ms`: the window starts this long before the VAD reports speech.
 /// The VAD's own lag is ~0.3–0.6 s; a longer quiet lead-in also decodes better (bench WER 16.0%
 /// at 850 ms → 14.7% at 1500 ms, no extra lag).
@@ -94,6 +102,10 @@ const HOLD_MS: u32 = 0;
 const FIRST_MS: u32 = 0;
 /// Don't move the window by less than this.
 const MIN_ADVANCE_MS: u32 = 1000;
+/// Paste-on-stop decodes only at pauses, so a long stretch without one would all be decoded on
+/// stop (14 s took 1.5 s). Once the open window is this long it gets partial decodes too (typed
+/// nothing), which commit words and move the window, so the decode on stop stays short.
+const PASTE_WINDOW_MS: u32 = 6000;
 const MAX_RECORDING: Duration = Duration::from_secs(10 * 60);
 /// Keep the mic open this long after a dictation so the next one starts instantly.
 const MIC_WARM_FOR: Duration = Duration::from_secs(60);
@@ -113,6 +125,11 @@ struct Session {
     live: Live,
     /// Bytes of `live.text` already typed into the user's window.
     typed: usize,
+    /// The post-processed text typed into the window so far in this sentence (Live mode): the
+    /// `prev_text` for the next chunk's post-processing. Cleared when the user types or moves.
+    typed_out: String,
+    /// Delivery mode, fixed for the whole recording.
+    mode: DeliveryMode,
     last_partial: Instant,
     last_speech: Instant,
     started: Instant,
@@ -127,8 +144,8 @@ struct Worker {
     app: AppHandle,
     notes: Sender<WorkerNote>,
     engine: Option<SherpaEngine>,
-    /// (model, threads, hotwords on): beam search is only loaded when there are hotwords.
-    engine_key: (String, u32, bool),
+    /// (model, threads, beam width): 0 = greedy (no hotwords), see `beam_width`.
+    engine_key: (String, u32, i32),
     /// "My words" for the engine, snapshot when a dictation starts.
     hotwords: Vec<String>,
     vad: Option<Segmenter>,
@@ -148,7 +165,7 @@ impl Worker {
             app,
             notes,
             engine: None,
-            engine_key: (String::new(), 0, false),
+            engine_key: (String::new(), 0, 0),
             hotwords: Vec::new(),
             vad: None,
             mic: None,
@@ -177,7 +194,15 @@ impl Worker {
                     if self.session.is_none() {
                         self.mic = None;
                         if self.wanted_engine_key() != self.engine_key {
+                            // Reload now (e.g. the delivery mode changed the beam width), so the
+                            // next dictation doesn't wait for it. An unloaded model stays unloaded.
+                            let was_loaded = self.engine.is_some();
                             self.engine = None;
+                            if was_loaded {
+                                if let Err(e) = self.ensure_engine() {
+                                    tracing::warn!("speech model not reloaded: {e:#}");
+                                }
+                            }
                         }
                     }
                 }
@@ -192,10 +217,10 @@ impl Worker {
         self.app.state::<AppState>().settings()
     }
 
-    fn wanted_engine_key(&self) -> (String, u32, bool) {
+    fn wanted_engine_key(&self) -> (String, u32, i32) {
         let s = self.settings();
-        let hotwords = !s.hotwords().is_empty();
-        (s.model_id, s.threads, hotwords)
+        let width = beam_width(s.delivery_mode, !s.hotwords().is_empty());
+        (s.model_id, s.threads, width)
     }
 
     fn ensure_engine(&mut self) -> anyhow::Result<()> {
@@ -208,7 +233,7 @@ impl Worker {
             &key.0,
             models::model_dir(&key.0)?,
             key.1,
-            DecodeOptions::for_hotwords(key.2),
+            decode_options(key.2),
         );
         engine.load()?;
         self.engine = Some(engine);
@@ -276,6 +301,8 @@ impl Worker {
             audio,
             live: Live::default(),
             typed: 0,
+            typed_out: String::new(),
+            mode: settings.delivery_mode,
             last_partial: Instant::now(),
             last_speech: Instant::now(),
             started: Instant::now(),
@@ -291,7 +318,7 @@ impl Worker {
             vad.reset();
             vad.accept(&s.audio);
         }
-        tracing::info!("recording started");
+        tracing::info!(mode = ?settings.delivery_mode, "recording started");
     }
 
     fn tick(&mut self) {
@@ -347,19 +374,26 @@ impl Worker {
                 }
             }
         }
-        let due = self
+        // Paste-on-stop decodes only at pauses (and in long stretches without one) and types
+        // nothing until the recording ends.
+        let live = self
             .session
             .as_ref()
-            .is_some_and(|s| s.last_partial.elapsed() >= PARTIAL_EVERY);
+            .is_some_and(|s| s.mode == DeliveryMode::Live);
+        let due = self.session.as_ref().is_some_and(|s| {
+            s.last_partial.elapsed() >= PARTIAL_EVERY
+                && wants_partial(s.mode, s.live.window_ms(s.audio.len()))
+        });
         if due && speaking {
             changed |= self.decode_partial();
         }
         // Live typing: committed words go into the focused window as soon as no keys are held
         // (hands-free mode). While the hotkey is held they wait, and go in when it's released.
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.typed < s.live.text.len())
+        if live
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.typed < s.live.text.len())
         {
             match self.type_pending(false) {
                 Ok(true) => changed = true,
@@ -487,18 +521,30 @@ impl Worker {
         }
         crate::overlay::hide(&self.app);
         let decode_ms = released.elapsed().as_millis() as u32;
-        let typed = self.type_pending(true);
+        let paste = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.mode == DeliveryMode::PasteOnStop);
+        let typed = if paste {
+            self.paste_all()
+        } else {
+            self.type_pending(true).map(|_| None)
+        };
         let Some(s) = self.session.take() else { return };
         if let Some(v) = &self.vad {
             v.reset();
         }
-        if let Err(e) = typed {
-            self.end_session_ui();
-            return self.fail(format!("Could not type into the window: {e:#}"));
-        }
-        let text = s.live.text;
+        let pasted = match typed {
+            Ok(p) => p,
+            Err(e) => {
+                self.end_session_ui();
+                return self.fail(format!("Could not type into the window: {e:#}"));
+            }
+        };
+        let text = pasted.unwrap_or(s.live.text);
         let total_ms = released.elapsed().as_millis() as u32;
         tracing::info!(
+            mode = ?s.mode,
             audio_s = s.audio.len() as f32 / TARGET_RATE as f32,
             chars = text.len(),
             decode_ms,
@@ -531,7 +577,29 @@ impl Worker {
         s.last_hwnd = hwnd;
         if moved && s.typed > 0 {
             s.live.discard_pending_punct();
+            // What was typed before no longer leads into the next words.
+            s.typed_out.clear();
         }
+    }
+
+    /// Paste-on-stop: post-process the whole transcript once and insert it in one go. Returns the
+    /// inserted text (None when there was nothing to insert).
+    fn paste_all(&mut self) -> anyhow::Result<Option<String>> {
+        let settings = self.settings();
+        let Some(s) = self.session.as_ref() else {
+            return Ok(None);
+        };
+        let out = paste_text(
+            &s.live.text,
+            settings.post_ctx(),
+            settings.add_trailing_space,
+        );
+        if out.is_empty() {
+            return Ok(None);
+        }
+        crate::output::inserter::insert_text(&out, settings.insert_mode)?;
+        tracing::debug!(text = %out, "pasted");
+        Ok(Some(out))
     }
 
     fn type_pending(&mut self, at_end: bool) -> anyhow::Result<bool> {
@@ -545,9 +613,9 @@ impl Worker {
         // Post-processing runs per typed chunk, which is often mid-sentence (see T10 Questions).
         // Typed text is never taken back, so while talking, trailing words that may start a
         // longer dictionary entry (" Chat" when "GPT" may come next) wait for the next words.
-        let mut ctx = settings.post_ctx();
-        // Only the end of the utterance decides about the trailing period (T17).
-        ctx.at_end = at_end;
+        // Only the end of the utterance decides about the trailing period (T17); the text typed
+        // before is the context for casing and context rules (T09-v2).
+        let ctx = chunk_ctx(settings.post_ctx(), &s.typed_out, at_end);
         let pending = &s.live.text[s.typed..];
         let cut = if at_end {
             pending.len()
@@ -579,6 +647,7 @@ impl Worker {
         tracing::debug!(text = %chunk, "typed");
         if let Some(s) = self.session.as_mut() {
             s.typed += cut;
+            s.typed_out.push_str(&chunk);
         }
         Ok(true)
     }
@@ -606,6 +675,58 @@ impl Worker {
             }
         }
     }
+}
+
+/// Beam width for the recognizer: 0 = greedy (no hotwords to boost); with hotwords 2 for Live
+/// (decodes 4×/s, so it must stay cheap) and 4 for paste-on-stop (one decode per pause, so the
+/// wider beam costs little and keeps rare hotwords from being pruned early).
+pub fn beam_width(mode: DeliveryMode, has_hotwords: bool) -> i32 {
+    match (has_hotwords, mode) {
+        (false, _) => 0,
+        (true, DeliveryMode::Live) => 2,
+        (true, DeliveryMode::PasteOnStop) => 4,
+    }
+}
+
+/// Whether the segment being spoken gets partial decodes: always in Live; in paste-on-stop only
+/// once the window is `PASTE_WINDOW_MS` long, to keep the decode on stop short.
+pub fn wants_partial(mode: DeliveryMode, window_ms: u32) -> bool {
+    mode == DeliveryMode::Live || window_ms >= PASTE_WINDOW_MS
+}
+
+/// Decoder options for a beam width from `beam_width`.
+pub fn decode_options(width: i32) -> DecodeOptions {
+    let mut o = DecodeOptions::for_hotwords(width > 0);
+    if width > 0 {
+        o.max_active_paths = width;
+    }
+    o
+}
+
+/// Post-processing settings for a live chunk: `typed_out` (what this sentence already typed) is
+/// the `prev_text`, so a chunk that starts mid-sentence keeps its period, gets no false capital,
+/// and context rules see the words before it.
+pub fn chunk_ctx(mut ctx: PostCtx, typed_out: &str, at_end: bool) -> PostCtx {
+    ctx.at_end = at_end;
+    ctx.prev_text = (!typed_out.is_empty()).then(|| typed_out.to_string());
+    ctx
+}
+
+/// Paste-on-stop output: the whole raw transcript post-processed once as one utterance, plus the
+/// trailing space when that setting is on. Empty when there is nothing to insert.
+pub fn paste_text(raw: &str, mut ctx: PostCtx, trailing_space: bool) -> String {
+    ctx.at_end = true;
+    ctx.prev_text = None;
+    let mut out = crate::postprocess::run_pipeline(raw, &ctx)
+        .trim()
+        .to_string();
+    if out.is_empty() {
+        return out;
+    }
+    if trailing_space {
+        out.push(' ');
+    }
+    out
 }
 
 /// True when silence auto-stop is enabled (`limit_secs > 0`) and at least `limit_secs` have
@@ -1224,6 +1345,13 @@ impl Live {
     /// Words being decoded that are not committed yet.
     pub fn preview(&self) -> String {
         self.seg.preview()
+    }
+
+    /// How long the decode window would be if it ended at `audio_len` (0 before speech).
+    pub fn window_ms(&self, audio_len: usize) -> u32 {
+        self.live_from.map_or(0, |from| {
+            ((self.ctx.len() + audio_len.saturating_sub(from)) / SAMPLES_PER_MS) as u32
+        })
     }
 
     /// The VAD hears speech; the recording is `audio_len` long.
@@ -2133,22 +2261,38 @@ mod tests {
     /// Runs `Live` on a recording in 30 ms chunks, like the worker (partials every
     /// `PARTIAL_EVERY` of audio while the VAD hears speech). Prints the timeline of typed text
     /// and the decode times; returns the full text.
+    struct SimOut {
+        text: String,
+        /// Seconds from a word's first appearance in a partial to it being typed (Live only).
+        lags: Vec<f32>,
+        /// Decode time of the segments still open when the recording ended: the decode part of
+        /// release → text.
+        stop_ms: u32,
+    }
+
+    /// FV_HOTWORDS="Opus,ChatGPT": decode with these hotwords (the engine must use beam search).
+    fn env_hotwords() -> Vec<String> {
+        std::env::var("FV_HOTWORDS")
+            .map(|h| h.split(',').map(|w| w.trim().to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    /// `partials`: false simulates paste-on-stop (decode only when the VAD closes a segment).
     fn simulate_live(
         engine: &SherpaEngine,
         vad: &Segmenter,
         audio: &[f32],
         tuning: LiveTuning,
         verbose: bool,
-    ) -> (String, Vec<f32>) {
+        partials: bool,
+        hotwords: &[String],
+    ) -> SimOut {
         use std::cell::RefCell;
         let rate = TARGET_RATE as f32;
         let every = (PARTIAL_EVERY.as_millis() as usize * TARGET_RATE as usize) / 1000;
         // (decode ms, window seconds), and whether word times matched the text
         let last = RefCell::new((0u32, 0f32));
-        // FV_HOTWORDS="Opus,ChatGPT": decode with these hotwords (the engine must use beam search).
-        let hotwords: Vec<String> = std::env::var("FV_HOTWORDS")
-            .map(|h| h.split(',').map(|w| w.trim().to_string()).collect())
-            .unwrap_or_default();
+        let mut stop_ms = 0u32;
         let decode = |samples: &[f32]| {
             let t = engine
                 .transcribe(
@@ -2157,7 +2301,7 @@ mod tests {
                         sample_rate: TARGET_RATE,
                     },
                     &EngineCtx {
-                        hotwords: &hotwords,
+                        hotwords,
                         prev_text: None,
                     },
                 )
@@ -2205,6 +2349,9 @@ mod tests {
                 live.segment_end(&audio[..pos], sg.start, sg.samples.len(), decode);
                 let (ms, win) = *last.borrow();
                 final_ms.push(ms);
+                if finished {
+                    stop_ms += ms;
+                }
                 let added = live.text[before..].to_string();
                 end_words += words_in(&added);
                 if verbose {
@@ -2216,7 +2363,12 @@ mod tests {
             }
             if !finished && vad.speaking() {
                 live.speech(pos);
-                if pos - last_partial >= every {
+                let mode = if partials {
+                    DeliveryMode::Live
+                } else {
+                    DeliveryMode::PasteOnStop
+                };
+                if wants_partial(mode, live.window_ms(pos)) && pos - last_partial >= every {
                     last_partial = pos;
                     let before = live.text.len();
                     let n_before = words_in(&live.text);
@@ -2264,17 +2416,26 @@ mod tests {
             .copied()
             .unwrap_or_default();
         if !verbose {
-            return (live.text, all_lags);
+            return SimOut {
+                text: live.text,
+                lags: all_lags,
+                stop_ms,
+            };
         }
         println!(
             "  audio {:.1} s | words typed live {live_words}, at pauses {end_words} | \
              partial decode median {pm_med} ms, p90 {pm_p90} ms, worst {} ms on {:.1} s | \
-             pause decodes {final_ms:?} ms | first seen → typed: median {lag_med:.2} s, p90 {lag_p90:.2} s",
+             pause decodes {final_ms:?} ms (at stop {stop_ms} ms) | first seen → typed: median \
+             {lag_med:.2} s, p90 {lag_p90:.2} s",
             audio.len() as f32 / rate,
             worst.0,
             worst.1,
         );
-        (live.text, all_lags)
+        SimOut {
+            text: live.text,
+            lags: all_lags,
+            stop_ms,
+        }
     }
 
     /// Real model + VAD on bench recordings, fed in 30 ms chunks like the live worker.
@@ -2296,9 +2457,32 @@ mod tests {
             "everyday_016.wav",
         ] {
             println!("{name}:");
-            let (text, _) =
-                simulate_live(&engine, &vad, &read_wav(name), LiveTuning::default(), true);
+            let audio = read_wav(name);
+            let text = simulate_live(
+                &engine,
+                &vad,
+                &audio,
+                LiveTuning::default(),
+                true,
+                true,
+                &[],
+            )
+            .text;
             println!("  text: {text}");
+            let paste = simulate_live(
+                &engine,
+                &vad,
+                &audio,
+                LiveTuning::default(),
+                false,
+                false,
+                &[],
+            );
+            println!(
+                "  paste-on-stop ({} ms at stop): {}",
+                paste.stop_ms, paste.text
+            );
+            assert!(!paste.text.is_empty());
             if name == "tech_terms_001.wav" {
                 assert!(
                     text.to_lowercase().contains("review the architecture"),
@@ -2325,10 +2509,17 @@ mod tests {
         for path in std::env::var("FV_WAV").unwrap().split(';') {
             let audio = read_wav_path(std::path::Path::new(path));
             let verbose = std::env::var("FV_VERBOSE").is_ok();
-            let (text, _) = simulate_live(&engine, &vad, &audio, LiveTuning::default(), verbose);
-            let hotwords: Vec<String> = std::env::var("FV_HOTWORDS")
-                .map(|h| h.split(',').map(|w| w.trim().to_string()).collect())
-                .unwrap_or_default();
+            let hotwords = env_hotwords();
+            let text = simulate_live(
+                &engine,
+                &vad,
+                &audio,
+                LiveTuning::default(),
+                verbose,
+                true,
+                &hotwords,
+            )
+            .text;
             let clip = AudioClip {
                 samples: &audio,
                 sample_rate: TARGET_RATE,
@@ -2378,8 +2569,12 @@ mod tests {
         (row[h.len()], r.len())
     }
 
-    /// Live typing against decoding each clip whole, on the bench recordings with references.
-    /// FV_HOLDS="0,300,600" picks hold-back values to compare, FV_STEP=2 every 2nd clip.
+    /// Live typing against decoding each clip whole and against paste-on-stop (T09-v2), on the
+    /// bench recordings with references. FV_TUNINGS="hold_ms:first_ms,..." picks live tunings to
+    /// compare, FV_STEP=2 every 2nd clip. FV_APP=1 decodes like the app with the default settings:
+    /// the built-in hotwords, beam 2 for live and beam 4 for paste-on-stop (else greedy for all).
+    /// "post" WER runs `postprocess::run_pipeline` once over the text (in the app, live text is
+    /// post-processed per typed chunk, so live "post" is only close to what gets typed).
     /// cargo test --release live_vs_whole -- --ignored --nocapture
     #[test]
     #[ignore]
@@ -2413,16 +2608,36 @@ mod tests {
             .filter(|n| n.ends_with(".wav"))
             .collect();
         names.sort();
-        let mut engine = SherpaEngine::new(
-            models::DEFAULT_MODEL_ID,
-            models::model_dir(models::DEFAULT_MODEL_ID).unwrap(),
-            4,
-        );
-        engine.load().unwrap();
+        let app = std::env::var("FV_APP").is_ok();
+        let settings = crate::settings::Settings::default();
+        let hotwords = if app { settings.hotwords() } else { Vec::new() };
+        let post = settings.post_ctx();
+        let load = |mode: DeliveryMode| {
+            let width = if app {
+                beam_width(mode, !hotwords.is_empty())
+            } else {
+                0
+            };
+            let mut e = SherpaEngine::with_options(
+                models::DEFAULT_MODEL_ID,
+                models::model_dir(models::DEFAULT_MODEL_ID).unwrap(),
+                4,
+                decode_options(width),
+            );
+            e.load().unwrap();
+            e
+        };
+        let engine = load(DeliveryMode::Live);
+        let paste_engine = load(DeliveryMode::PasteOnStop);
         let vad = Segmenter::new(&models::vad_path().unwrap()).unwrap();
         // per config: (word errors, ref words, clips whose first 2 words differ, lags)
         let mut whole = (0, 0, 0);
         let mut live = vec![(0, 0, 0, Vec::new()); holds.len()];
+        // (raw errors, post errors, ref words, stop decode ms per clip) for live[0] and paste
+        let mut live_stop = (0, 0, 0, Vec::new());
+        let mut paste = (0, 0, 0, Vec::new());
+        let post_wer =
+            |reference: &str, text: &str| wer(reference, &paste_text(text, post.clone(), false)).0;
         let first2 = |reference: &str, hyp: &str| {
             let f = |t: &str| {
                 t.split_whitespace()
@@ -2451,9 +2666,33 @@ mod tests {
                 .text;
             let (e, n) = wer(&reference, &t);
             whole = (whole.0 + e, whole.1 + n, whole.2 + first2(&reference, &t));
+            let p = simulate_live(
+                &paste_engine,
+                &vad,
+                &audio,
+                LiveTuning::default(),
+                false,
+                false,
+                &hotwords,
+            );
+            let (e, n) = wer(&reference, &p.text);
+            paste.0 += e;
+            paste.1 += post_wer(&reference, &p.text);
+            paste.2 += n;
+            paste.3.push(p.stop_ms);
             for (i, &tuning) in holds.iter().enumerate() {
-                let (text, lags) = simulate_live(&engine, &vad, &audio, tuning, false);
+                let SimOut {
+                    text,
+                    lags,
+                    stop_ms,
+                } = simulate_live(&engine, &vad, &audio, tuning, false, true, &hotwords);
                 let (e, n) = wer(&reference, &text);
+                if i == 0 {
+                    live_stop.0 += e;
+                    live_stop.1 += post_wer(&reference, &text);
+                    live_stop.2 += n;
+                    live_stop.3.push(stop_ms);
+                }
                 let l = &mut live[i];
                 l.0 += e;
                 l.1 += n;
@@ -2485,6 +2724,149 @@ mod tests {
                 pct(90)
             );
         }
+        for (label, (raw, posted, n, stops)) in [("live", live_stop), ("paste-on-stop", paste)] {
+            let mut stops = stops;
+            stops.sort_unstable();
+            let q = |p: usize| stops.get(stops.len() * p / 100).copied().unwrap_or(0);
+            println!(
+                "{label} (app={app}): raw WER {:.2}%, post-processed WER {:.2}% ({n} words) | \
+                 decode at stop median {} ms, p90 {} ms, max {} ms (+{} ms post-roll)",
+                100.0 * raw as f32 / n as f32,
+                100.0 * posted as f32 / n as f32,
+                q(50),
+                q(90),
+                stops.last().copied().unwrap_or(0),
+                POST_ROLL.as_millis()
+            );
+        }
+    }
+
+    #[test]
+    fn beam_width_by_mode() {
+        assert_eq!(beam_width(DeliveryMode::Live, false), 0);
+        assert_eq!(beam_width(DeliveryMode::PasteOnStop, false), 0);
+        assert_eq!(beam_width(DeliveryMode::Live, true), 2);
+        assert_eq!(beam_width(DeliveryMode::PasteOnStop, true), 4);
+        assert!(!decode_options(0).beam);
+        let o = decode_options(2);
+        assert!(o.beam);
+        assert_eq!(o.max_active_paths, 2);
+        let o = decode_options(4);
+        assert!(o.beam);
+        assert_eq!(o.max_active_paths, 4);
+    }
+
+    #[test]
+    fn partials_by_mode_and_window() {
+        assert!(wants_partial(DeliveryMode::Live, 0));
+        assert!(wants_partial(DeliveryMode::Live, 9000));
+        assert!(!wants_partial(DeliveryMode::PasteOnStop, 0));
+        assert!(!wants_partial(
+            DeliveryMode::PasteOnStop,
+            PASTE_WINDOW_MS - 1
+        ));
+        assert!(wants_partial(DeliveryMode::PasteOnStop, PASTE_WINDOW_MS));
+        let sec = TARGET_RATE as usize;
+        let mut live = Live::default();
+        assert_eq!(live.window_ms(sec * 3), 0);
+        live.tuning.lookback_ms = 1000;
+        live.speech(sec * 2);
+        assert_eq!(live.window_ms(sec * 4), 3000);
+    }
+
+    #[test]
+    fn post_roll_is_250_ms() {
+        assert_eq!(POST_ROLL, Duration::from_millis(250));
+    }
+
+    /// Live chunks are post-processed with what was typed before as `prev_text` (T09-v2).
+    #[test]
+    fn live_chunk_uses_prev_text() {
+        let base = PostCtx {
+            vocabulary: vec!["Claude".into()],
+            ..PostCtx::default()
+        };
+        // (pending chunk, typed before, at_end, typed)
+        let cases: &[(&str, &str, bool, &str)] = &[
+            // the start of a dictation: no prev_text, a leading breath "." goes
+            (". Free voice", "", false, "Free voice"),
+            // mid-sentence: the held-back full stop is kept, the next sentence keeps its capital
+            (". Then we", "it is great", false, ". Then we"),
+            // a false capital after a pause in the middle of a sentence
+            (" The model", "please fix", false, " the model"),
+            // names keep their capital
+            (" Claude is", "ask", false, " Claude is"),
+            // after a full stop a capital stays
+            (" The model", "it works.", false, " The model"),
+        ];
+        for (pending, typed, at_end, want) in cases {
+            let ctx = chunk_ctx(base.clone(), typed, *at_end);
+            assert_eq!(ctx.at_end, *at_end);
+            assert_eq!(ctx.prev_text.is_some(), !typed.is_empty());
+            assert_eq!(
+                crate::postprocess::run_pipeline(pending, &ctx),
+                *want,
+                "pending {pending:?} after {typed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn paste_text_runs_the_pipeline_once() {
+        let ctx = PostCtx {
+            vocabulary: vec!["ChatGPT".into()],
+            dictionary: vec![("ChatGPT".into(), "ChatGPT".into())],
+            commands_on: true,
+            remove_fillers: true,
+            ..PostCtx::default()
+        };
+        // (raw transcript, trailing space, inserted)
+        let cases: &[(&str, bool, &str)] = &[
+            ("", true, ""),
+            (" . ", true, ""),
+            (
+                "I asked chat GPT um about it. Then we left.",
+                true,
+                "I asked ChatGPT about it. Then we left. ",
+            ),
+            // a short phrase loses its period (trailing period "Auto", T17)
+            ("Then we left.", false, "Then we left"),
+            // a leading breath period never starts the text
+            (". hello there friend", false, "Hello there friend"),
+        ];
+        for (raw, space, want) in cases {
+            assert_eq!(paste_text(raw, ctx.clone(), *space), *want, "raw {raw:?}");
+        }
+    }
+
+    /// Paste-on-stop drives `Live` with segment ends only (no partials): the whole transcript
+    /// builds up from the pause decodes, with context across pauses and no lone punctuation.
+    #[test]
+    fn paste_on_stop_builds_text_from_pauses_only() {
+        let sec = TARGET_RATE as usize;
+        let audio = vec![0.0f32; sec * 10];
+        let mut live = Live::default();
+        live.speech(sec);
+        live.segment_end(
+            &audio[..sec * 3],
+            sec,
+            sec + 4000,
+            fake("I asked chat GPT about it."),
+        );
+        assert_eq!(live.text, "I asked chat GPT about it");
+        // a breath at a pause
+        live.segment_end(&audio[..sec * 4], sec * 3, sec / 2, fake("."));
+        assert_eq!(live.text, "I asked chat GPT about it");
+        live.end();
+        let ctx = PostCtx {
+            vocabulary: vec!["ChatGPT".into()],
+            dictionary: vec![("ChatGPT".into(), "ChatGPT".into())],
+            ..PostCtx::default()
+        };
+        assert_eq!(
+            paste_text(&live.text, ctx, true),
+            "I asked ChatGPT about it. "
+        );
     }
 
     #[test]

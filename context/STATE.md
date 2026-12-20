@@ -1,36 +1,36 @@
 # Current state
 
-**Updated:** 2026-12-20 by Puku (DeepSeek-Flash) on branch `main`
+**Updated:** 2026-12-20 by Claude Opus 5.5 (Lead) on branch `main`
 
 ## Next step
 
-Publish `v0.1.2` (T10 post-processing) and start **Wave 2 (`T09-v2`)**: implement `docs/tasks/T09-v2-delivery-modes.md` (`PasteOnStop` default with Beam-4 hotwords, 250 ms `POST_ROLL`, `Live` `prev_text`), then ship `v0.1.3`.
+Owner voice-tests v0.1.3 (Settings → "When to insert text" shows Live; dictate in Notepad in both modes; check release → text `total_ms` in the log). Then pick between: **T17** (`docs/tasks/T17-fullstop-punctuation-control.md`, full-stop control; a broken partial attempt sits in `git stash` — do not apply blindly) or a **release → text latency** ticket (both modes are over the 400 ms budget, see below).
 
 ## In progress
 
-- `T10` (`docs/tasks/T10-postprocess.md`): implemented and all checks passing (`cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --lib` 70 passed / 0 failed, `pnpm lint`). Acceptance criteria ticked and `## Done notes` written. Version bumped to `0.1.2`.
-- Partial `T17` edits (`dictation.rs`, `hotkey/ll_hook.rs`, `vad/silero.rs`) did not compile and were moved out of the working tree to a stash: `partial T17 WIP (out of T10 scope)`. Apply after `T09-v2` or hand to a builder with `docs/tasks/T17-fullstop-punctuation-control.md`.
+- Nothing half-done in the working tree. Two stashes (`partial T17 WIP`, `partial T17 WIP 2`) hold a non-compiling earlier T17 attempt; leave them unless working on T17.
 
 ## Done and checked
 
-- `T10` post-processing pipeline: `defaults.rs` (~116 terms + sound-alike/context rules), `dictionary::apply_context`, `phonetic.rs` (vowel-invariant skeleton matcher), `commands.rs` (spoken commands + literal-prose guards), `format.rs` (fillers, stutters, decimals/units, spacing, `prev_text` casing), `default_pack_on` setting. Checked by: `cargo test --lib ` (70 passed, 0 failed), `pnpm lint`.
-- `v0.1.1` silence auto-stop (`T16`), `Live` punctuation/breath decode fixes, GitHub Release (`83b441b`). Checked by: `gh release list`.
-- `v0.1.0` tray app, `Win+Space` hook, `cpal` capture, Silero VAD, Parakeet TDT 0.6B v2 Beam-2 hotwords, waveform overlay (`6.43 MB` NSIS installer). Checked by: `12181eb`.
+- **v0.1.3 / T09-v2 delivery modes** (`docs/tasks/T09-v2-delivery-modes.md` Done notes): `DeliveryMode` setting (**Live default**, owner's choice; PasteOnStop opt-in, beam 4 with hotwords, pipeline once on stop), `POST_ROLL` 250 ms, `prev_text` for live chunks. Checked by: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (82 passed, 0 failed, 6 ignored), `pnpm lint`, `cargo test --release real_audio -- --ignored`, bench below.
+- Bench WER, 110 clips (`FV_APP=1 cargo test --release --lib live_vs_whole -- --ignored --nocapture`): Live post-processed 10.06%, PasteOnStop post-processed 7.68%, whole-clip raw 8.43%.
+- v0.1.2 (custom vocabulary, live-typing fixes) and v0.1.1 / v0.1.0 are published on GitHub Releases. Checked by: `gh release list`.
 - Personal ASR baseline across 110 clips (`parakeet_v2`: 20.4% WER, 0.049 RTF, 279 ms median). Checked by: `bench/results/latest.md`.
 
 ## Not verified
 
-- Post-`T10` `bench/run.py` + `bench/report.py` re-run: WER / term accuracy (`bench/terms.txt`, 95% target) not measured in this session.
-- `T10` release-build `< 2 ms` pipeline benchmark (debug test passes; release path asserted in test but `cargo test --release` not run).
-- `T17` (`docs/tasks/T17-fullstop-punctuation-control.md`) not implemented; earlier partial attempt is stashed.
+- v0.1.3 has not been voice-tested by the owner (in-app release → text, Esc in PasteOnStop, Beam-4 on "Puku"-type words).
+- Release → text budget: decode at stop alone measured Live median 416 / p90 522 ms, PasteOnStop median 524 / p90 715 ms (22 clips, idle CPU), plus 250 ms post-roll: over the 400 ms target in both modes.
+- History/SQLite save before insert (Zero-Lost-Dictation) is not implemented yet (`transcript_ready` has `id: 0`; T12).
+- `bench/run.py` + `report.py` not re-run after T10/T09-v2; term accuracy (95% target) not measured.
 
 ## Problems right now
 
-- `ai_prompts_001` and `ai_prompts_002` in `bench/recordings/` contain free-form speech instead of the prompt reference text (over 800% WER). Re-record with `uv run record.py --only ai_prompts_001,ai_prompts_002`.
+- `ai_prompts_001` and `ai_prompts_002` in `bench/recordings/` contain free-form speech instead of the prompt reference text. Re-record with `uv run record.py --only ai_prompts_001,ai_prompts_002`.
+- Settings window shows "Loadingâ€¦" (mojibake in `app/src/windows/Settings.tsx`) while loading.
 
 ## Files needed
 
-- `docs/ARCHITECTURE.md`
-- `docs/ROADMAP.md`
-- `docs/tasks/T09-v2-delivery-modes.md`
+- `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`
+- `docs/tasks/T09-v2-delivery-modes.md` (Done notes, measurements)
 - `docs/tasks/T17-fullstop-punctuation-control.md`

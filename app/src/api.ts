@@ -5,6 +5,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type HotkeyMode = "hold" | "toggle";
 export type InsertMode = "paste" | "type";
+/** When text goes in: typed live while speaking (default) or pasted once on stop. */
+export type DeliveryMode = "live" | "paste_on_stop";
 export type LlmProvider = "off" | "ollama" | "claude";
 export type LlmMode = "light" | "prompt";
 
@@ -30,6 +32,7 @@ export interface Settings {
   threads: number;
   unload_after_minutes: number;
   insert_mode: InsertMode;
+  delivery_mode: DeliveryMode;
   add_trailing_space: boolean;
   commands_on: boolean;
   remove_fillers: boolean;

@@ -14,7 +14,7 @@ Build a private, local Windows voice-to-text tool that beats both Windows Voice 
 - [ ] Technical term accuracy on `bench/terms.txt` reaches **95% or higher** (up from 65.3% raw / 78.1% Phase-1 hotwords)
 - [ ] Median hotkey release-to-text latency is **at most 400 ms** for 15 s of speech on CPU (i9-13900HX)
 - [ ] Zero-Lost-Dictation guarantee: every finished transcript is saved to SQLite (`%APPDATA%\FreeVoice\history.db`) before `insert_text`, with clipboard fallback on elevated windows and one-click `learn_fix`
-- [ ] Both **Precision Paste-on-Stop** (default) and **Live Stream** delivery modes work cleanly, plus hands-free silence auto-stop
+- [ ] Both **Live Stream** (default, owner's choice) and **Precision Paste-on-Stop** delivery modes work cleanly, plus hands-free silence auto-stop
 - [ ] Idle RAM (model unloaded) is **at most 150 MB** and the NSIS setup installer is **at most 20 MB** (models excluded), published on GitHub Releases
 
 ## In scope
