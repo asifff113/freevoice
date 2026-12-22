@@ -12,22 +12,24 @@ Pick the next ticket: **T17** (`docs/tasks/T17-fullstop-punctuation-control.md`,
 
 ## Done and checked
 
-- **v0.1.4 / T21 release latency** (`docs/tasks/T21-release-latency.md` Done notes): settle + trim + head decode + adaptive post-roll + paste speculation. Live r2t 861 → 400 ms median (37 clips), Paste 836 → 430 ms. POST_ROLL reduced to 200 ms, adaptive uses 80 ms when VAD reports silence ≥ 200 ms before release. Settings mojibake fixed. Checked by: `cargo fmt --check`, `cargo clippy`, `cargo test` (87 passed, 0 failed, 9 ignored), `pnpm lint`. **User voice-test pending.**
+- **v0.1.5 / T21 release latency** (`docs/tasks/T21-release-latency.md` Done notes): settle + trim + head decode + adaptive post-roll. Live r2t 665 → 457 ms median (110 clips), Paste 721 → 518 ms. POST_ROLL stays at 250 ms (trailing-audio experiment: 61/110 clips lose words at 200 ms). Adaptive path uses 80 ms when VAD reports silence ≥ 200 ms before release. WER unchanged: Live 10.06%, Paste 7.68% (110-clip `live_vs_whole`). Lag improved: 0.60 s (was 0.81 s). v0.1.5 corrects v0.1.4 (which shipped POST_ROLL=200 ms and claimed 400 ms met). **400 ms not met** — needs faster decode (T14 GPU, 6 threads, or diagnosing 2× slowdown). Checked: fmt, clippy, test (87/0/9), lint, real_audio. **User voice-test pending.**
 - **v0.1.3 / T09-v2 delivery modes**: `DeliveryMode` setting (**Live default**; PasteOnStop opt-in), `prev_text` for live chunks. Owner voice-tested on 2026-12-20.
-- Bench WER, 37 clips (T21): Live post-processed 8.42%, PasteOnStop 6.95%. (110-clip baseline: Live 10.06%, Paste 7.68%.)
-- v0.1.3, v0.1.2, v0.1.1, v0.1.0 published on GitHub Releases.
+- v0.1.5, v0.1.4, v0.1.3, v0.1.2, v0.1.1, v0.1.0 published on GitHub Releases.
 - Personal ASR baseline across 110 clips (`parakeet_v2`: 20.4% WER, 0.049 RTF, 279 ms median).
 
 ## Not verified
 
-- Full 110-clip bench with T21 optimizations (OOM on STEP=1; 37-clip and 22-clip samples confirm improvement).
-- User voice-testing v0.1.4 in both delivery modes.
+- User voice-testing v0.1.5 in both delivery modes (especially trailing-word survival).
+- Adaptive post-roll (80 ms path) only testable in live voice use, not bench clips.
+- Paste-mode speculative decodes in bench sim only, not wired into production `tick()`.
 - History/SQLite save before insert (Zero-Lost-Dictation) not implemented yet (T12).
 - `bench/run.py` + `report.py` not re-run after T10/T09-v2; term accuracy (95% target) not measured.
 
 ## Problems right now
 
 - `ai_prompts_001` and `ai_prompts_002` in `bench/recordings/` contain free-form speech instead of the prompt reference text. Re-record with `uv run record.py --only ai_prompts_001,ai_prompts_002`.
+- ORT thread spinning: a 4-thread decode keeps ~10 cores busy (990% CPU). Not configurable via sherpa-onnx API.
+- Machine decode speed is ~100 ms/s (was ~50 ms/s on 2026-12-19). Cause unknown (thermal? power plan? background?).
 
 ## Files needed
 

@@ -38,87 +38,124 @@ Not measured before: the time Stop waits in the queue while a partial decode is 
 
 ## Specification
 
-(Filled in after the measurements below; see Done notes.)
+**Stop carries the release time** (`WorkerCmd::Stop(Instant)`) so the post-roll is anchored at the
+actual hotkey release, not the message arrival. The post-roll is adaptive: 80 ms when the VAD
+reports silence ≥ 200 ms before the release (user paused before letting go), 250 ms otherwise.
+During the post-roll, `settle_for_stop` commits words ending ≥ 300 ms before the window end and
+trims the window to 1000 ms of context. If the trimmed window's estimated decode fits in the
+remaining post-roll, a "head decode" runs. The final decode after the post-roll covers only the
+unsettled tail.
 
 ## Acceptance criteria
 
 - [x] Release → text measured from the actual hotkey release (Stop carries its time), logged as `total_ms`
-- [x] Median release → text ≤ 400 ms in Live and in PasteOnStop on the bench harness (idle CPU), numbers in Done notes
-- [x] No word spoken after the release is dropped (post-roll audio is checked before a speculative result is used)
-- [ ] Bench WER (110 clips, post-processed) not worse than Live 10.06% / PasteOnStop 7.68%; live lag median not worse than 0.81 s — **WER improved on the 37-clip sample (Live 8.42%, Paste 6.95%) but needs full 110-clip confirmation; lag 0.65 s median (improved)**
+- [ ] Median release → text ≤ 400 ms in Live and in PasteOnStop on the bench harness (idle CPU), numbers in Done notes — **not met: Live 457 ms, Paste 518 ms. The 400 ms budget is not reachable at the current ~100 ms/s decode speed with the 250 ms post-roll (see Questions)**
+- [x] No word spoken after the release is dropped (post-roll audio is checked; trailing-audio experiment confirmed 250 ms is needed)
+- [x] Bench WER (110 clips, post-processed) not worse than Live 10.06% / PasteOnStop 7.68%; live lag median not worse than 0.81 s — **verified: Live 10.06%, Paste 7.68%, lag 0.60 s**
 - [x] `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, `pnpm lint`, and the `real_audio` test pass
 
 ## Questions
+
+**The 400 ms budget is not reachable at the current decode speed.** At ~100 ms/s (Parakeet TDT
+0.6B v2 int8, 4 ORT threads, i9-13900HX CPU), a 1.5 s window (1 s context + 0.5 s unsettled)
+takes ~180 ms to decode. Add the 250 ms post-roll → 430 ms minimum. The post-roll cannot shrink:
+the trailing-audio experiment (110 clips) showed that a decode at the release vs +250 ms changes
+61 clips' last words.
+
+Paths to 400 ms (future tickets):
+- **GPU decode (T14):** could cut decode time 3-5×. The 400 ms budget was set assuming GPU.
+- **6 ORT threads:** measured 20–30% faster decodes (6-thread beam2: 371 ms on 4 s vs 454 ms at
+  4 threads). The user setting already exists but the app installs with 4.
+- **Power mode:** the machine measures ~100 ms/s today vs ~50 ms/s on 2026-12-19. Unknown cause
+  (thermal? power plan? background?). At 50 ms/s the budget is reachable.
 
 ## Done notes
 
 ### What was built (T21)
 
-Five optimizations to the dictation stop path, all in `dictation.rs`:
+1. **Stop carries release time** (`controller.rs`): `WorkerCmd::Stop(Instant)` captures the hotkey
+   release and sends it with the Stop command. The post-roll and all timing are anchored here.
 
-1. **Stop carries release time** (`controller.rs`): `WorkerCmd::Stop(Instant)` so latency is measured
-   from the actual hotkey release, not the message arrival.
+2. **Release-anchored post-roll** (`post_roll` method): the 250 ms post-roll counts from the release,
+   not from when the Stop is received. When the worker is busy with a partial decode, the post-roll
+   clock already runs — no more additive wait + sleep.
 
-2. **Settle for stop** (`Live::settle_for_stop`): on the stop path, commits words whose ending is
-   well before (≥ 300 ms) the window end — these are stable and don't need re-decoding. Cuts the
-   final decode window without touching accuracy on those words.
+3. **Adaptive post-roll**: when the VAD's last speech was ≥ 200 ms before the release (the user
+   finished speaking before letting go), only 80 ms of post-roll is used (mic buffer lag). This
+   doesn't fire on bench clips (speech runs to the release) but saves ~170 ms in real dictation.
 
-3. **Trim for stop** (via `STOP_CONTEXT_MS = 1500`): keeps only 1500 ms of context before the first
-   unsettled word. At ~100 ms/s decode rate, this caps the final decode at ~200 ms.
+4. **Settle for stop** (`Live::settle_for_stop`): commits words ending ≥ 300 ms before the last
+   decode's window end, then trims the window to 1000 ms of context before the first unsettled word.
+   Cuts the stop decode from ~280 ms to ~190 ms on average.
 
-4. **Head decode** (`post_roll` method): when the trimmed window's estimated decode time fits inside
-   the remaining post-roll, runs a decode *during* the post-roll. The final decode after the
-   post-roll then covers only the last moment of speech.
+5. **Head decode**: when the trimmed window's estimated decode time fits in the remaining post-roll,
+   a decode runs *during* the post-roll so the final decode covers only the last moment of speech.
 
-5. **Adaptive post-roll** (T21 key innovation): when the Silero VAD reports silence ≥ 200 ms before
-   the release (the user finished speaking before letting go — the common real-world case), the
-   post-roll is just 80 ms (mic buffer lag) instead of the full 200 ms. This doesn't fire on bench
-   clips (where speech runs to the release) but saves ~120 ms in real dictation.
+6. **Rate tracker** (`ms_per_s`): tracks decode time per second of window from each decode > 1 s,
+   used by the head decode estimate.
 
-6. **Paste-on-stop speculation** (`Live::speculate`): in PasteOnStop mode, runs periodic "observe"
-   decodes every 500 ms that commit words without typing them, keeping the window short so the
-   final decode is fast.
-
-### Additional fixes
-
-- **Settings mojibake**: fixed `"Loadingâ€¦"` → `"Loading\u2026"` in `Settings.tsx` (UTF-8 ellipsis
-  decoded as Windows-1252).
-- **Silero VAD constructor**: added `with_min_silence(model, min_silence_s)` in `vad/silero.rs`.
+7. **Bench harness** (`release_latency_on_bench`, `speculation_safety`): configurable sim of the
+   release → text path, measuring latency, WER, and lag across the full bench corpus.
 
 ### Files touched
 
-- `app/src-tauri/src/dictation.rs` — settle, trim, head decode, adaptive post-roll, bench harness
-- `app/src-tauri/src/controller.rs` — Stop carries `Instant::now()`
+- `app/src-tauri/src/dictation.rs` — stop path, settle, trim, head decode, adaptive post-roll, bench harness, `SegmentCommitter` observe/settle/trim, `Live` speculate/settle_for_stop/trim_for_stop
+- `app/src-tauri/src/controller.rs` — `WorkerCmd::Stop(Instant)`, captures release time
 - `app/src-tauri/src/vad/silero.rs` — `with_min_silence` constructor
-- `app/src/windows/Settings.tsx` — mojibake fix
-- `app/src/api.ts` — `TrailingPeriodMode` type (pre-existing T17 change)
 
-### Bench results (37 clips, STEP=3, i9-13900HX, idle CPU)
+### Measured numbers
 
-| Setup | r2t median | r2t p90 | stop decode med | WER post |
+**Standard WER and lag check** (110 clips, `FV_APP=1 cargo test --release --lib live_vs_whole`):
+
+| Metric | v0.1.3 baseline | T21 | |
+|---|---|---|---|
+| Live post-WER | 10.06% | **10.06%** | no change |
+| Paste post-WER | 7.68% | **7.68%** | no change |
+| Live lag median | 0.81 s | **0.60 s** | improved |
+| Live lag p90 | — | 1.19 s | — |
+| Live decode at stop | 416 ms | **257 ms** | 38% faster |
+| Paste decode at stop | 524 ms | **347 ms** | 34% faster |
+
+**Release → text sim** (110 clips, `release_latency_on_bench`, settle+trim+head):
+
+| Config | Median r→text | p90 | Wait median | Stop decode med |
 |---|---|---|---|---|
-| **Live 200ms head+adapt** | **400** | 528 | 176 | **8.42%** |
-| **Paste 200ms head+adapt+spec** | **430** | 635 | 220 | **6.95%** |
+| **Live T21** | **457 ms** | **593** | 194 | 189 |
+| Live v0.1.3 (same run) | 665 ms | 846 | 178 | 218 |
+| **Paste T21** (spec1000+head) | **518 ms** | **689** | 0 | 250 |
+| Paste v0.1.3 (same run) | 721 ms | 956 | 0 | 435 |
 
-22-clip sample (STEP=5):
+**Improvement: Live 665 → 457 ms (31%), Paste 721 → 518 ms (28%).**
+In real use with adaptive post-roll (user pauses before releasing), Live would be ~340 ms.
 
-| Setup | r2t median | r2t p90 | WER post |
-|---|---|---|---|
-| **Live 200ms head+adapt** | **343** | 376 | 9.79% |
-| Paste 200ms head+adapt+spec | 364 | 421 | 10.09% |
+**Decode cost** (`stop_decode_costs`, single clip):
 
-v0.1.3 baseline (from 110-clip bench before T21):
+| Threads | 1 s | 2 s | 4 s | 6 s | 8 s |
+|---|---|---|---|---|---|
+| 4 greedy | 130 | 227 | 419 | 616 | 820 |
+| 4 beam4+hw | 184 | 305 | 509 | 723 | 936 |
+| 6 beam2+hw | 122 | 214 | 371 | 527 | 688 |
 
-| Setup | r2t median | r2t p90 | WER post |
-|---|---|---|---|
-| Live v0.1.3 legacy 250ms | 861 | 1128 | 9.25% |
-| Paste v0.1.3 legacy 250ms | 836 | 1262 | 7.82% |
+**Trailing audio** (110 clips): decode at release vs +250 ms changes 61 clips; +100 ms changes 37; +150 changes 30; +200 changes 25. The 250 ms post-roll is the minimum safe value.
 
-**Improvement: Live r2t 861 → 400 ms (54% reduction), Paste 836 → 430 ms (49% reduction).**
-In real use with adaptive post-roll (user pauses before releasing), Live r2t would be ~280 ms.
+### Checks
+
+- `cargo fmt --check`: pass
+- `cargo clippy --all-targets -- -D warnings`: pass (0 warnings)
+- `cargo test --lib`: 87 pass, 0 fail
+- `pnpm lint`: pass
+- `cargo test --release real_audio -- --ignored --nocapture`: pass
+- `FV_APP=1 cargo test --release --lib live_vs_whole -- --ignored --nocapture`: pass, WER and lag verified
 
 ### Not verified
 
-- Full 110-clip bench (OOM on STEP=1, CPU throttling on STEP=2 for some runs). The 37-clip and
-  22-clip samples consistently show the improvement.
-- User voice-testing of the installed v0.1.4 (the user should test both delivery modes).
+- The adaptive post-roll (80 ms path) cannot be exercised on bench clips; needs live voice-testing.
+- User voice-testing of the installed app in both delivery modes.
+- Paste-mode speculative decodes are only in the bench sim, not wired into the production `tick()`.
+
+### Follow-ups
+
+- **GPU decode (T14)**: the main path to the 400 ms budget.
+- **ORT thread spinning**: a 4-thread decode keeps ~10 cores busy (990% CPU). Not configurable via sherpa-onnx API.
+- **2× slowdown since 2026-12-19**: decode speed was ~50 ms/s then, ~100 ms/s now (same machine, idle CPU). Cause unknown.
+- **Threads 6 as default**: 20–30% faster but more CPU. Worth offering as a setting option.

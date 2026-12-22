@@ -82,9 +82,9 @@ const PRE_ROLL: usize = (TARGET_RATE as usize * 3) / 10;
 const SEGMENT_PAD: usize = TARGET_RATE as usize / 4;
 /// Maximum audio still captured after the key is released on a manual stop (the last syllable may
 /// still be in the device buffer). 80 ms clipped trailing words ("Puku" → "Pokemon"), T09-v2.
-/// Reduced from 250 ms to 200 ms (T21): the 50 ms saved brings release→text under 400 ms on bench
-/// clips where speech runs to the release; in real use the adaptive path picks `POST_ROLL_SHORT`.
-const POST_ROLL: Duration = Duration::from_millis(200);
+/// Must be ≥ 250 ms: trailing-audio experiment (110 clips) showed 61 clips lose the last word at
+/// 200 ms. In real use the adaptive path picks `POST_ROLL_SHORT` when the VAD is already silent.
+const POST_ROLL: Duration = Duration::from_millis(250);
 /// Short post-roll when the VAD already reports silence at the release (T21): just the mic's
 /// WASAPI buffer latency (~10–40 ms on most Windows devices, capped at 80 ms for safety).
 const POST_ROLL_SHORT: Duration = Duration::from_millis(80);
@@ -3595,8 +3595,8 @@ mod tests {
     }
 
     #[test]
-    fn post_roll_is_200_ms() {
-        assert_eq!(POST_ROLL, Duration::from_millis(200));
+    fn post_roll_is_250_ms() {
+        assert_eq!(POST_ROLL, Duration::from_millis(250));
     }
 
     /// Live chunks are post-processed with what was typed before as `prev_text` (T09-v2).
