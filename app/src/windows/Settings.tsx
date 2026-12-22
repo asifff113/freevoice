@@ -50,7 +50,7 @@ export function Settings() {
   }, []);
 
   if (!settings) {
-    return <main className="page">{status.kind === "error" ? status.text : "Loadingâ€¦"}</main>;
+    return <main className="page">{status.kind === "error" ? status.text : "Loading\u2026"}</main>;
   }
 
   const set = <K extends keyof SettingsT>(key: K, value: SettingsT[K]) => {

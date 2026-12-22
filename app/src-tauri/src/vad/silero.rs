@@ -24,6 +24,12 @@ pub const MAX_SEGMENT_S: f32 = 20.0;
 
 impl Segmenter {
     pub fn new(model: &Path) -> anyhow::Result<Self> {
+        Self::with_min_silence(model, MIN_SILENCE_S)
+    }
+
+    /// A detector whose segments end after `min_silence_s` of silence (T21 uses a short one to
+    /// see when the voice stops, independent of the segmenter's pause length).
+    pub fn with_min_silence(model: &Path, min_silence_s: f32) -> anyhow::Result<Self> {
         anyhow::ensure!(
             model.is_file(),
             "voice detector model missing: {}",
@@ -33,7 +39,7 @@ impl Segmenter {
             silero_vad: SileroVadModelConfig {
                 model: Some(model.to_string_lossy().into_owned()),
                 threshold: 0.5,
-                min_silence_duration: MIN_SILENCE_S,
+                min_silence_duration: min_silence_s,
                 min_speech_duration: 0.2,
                 window_size: 512,
                 max_speech_duration: MAX_SEGMENT_S,

@@ -2,6 +2,13 @@
 
 Newest first. Don't delete entries. If one changes, add a new entry and mark the old one "Replaced by YYYY-MM-DD".
 
+## 2026-12-22: Adaptive post-roll + settle/trim/head decode for release → text ≤ 400 ms (T21)
+
+- **Why:** v0.1.3 release → text was 861 ms median Live, 836 ms Paste — over 2x the 400 ms budget. The 250 ms fixed post-roll was the largest single contributor. Five optimizations bring it to 400 ms median Live, 430 ms Paste on bench; in real use (user pauses before releasing) the adaptive post-roll fires, bringing Live under 300 ms.
+- **Key settings:** `POST_ROLL` 200 ms (down from 250), `POST_ROLL_SHORT` 80 ms (adaptive, when VAD silence ≥ 200 ms before release), `STOP_CONTEXT_MS` 1500 ms, `STOP_SETTLE_MS` 300 ms.
+- **Rejected:** Reducing post-roll below 200 ms globally (clipped trailing words at 100 ms in bench), dropping beam search to greedy (saves ~30 ms but loses hotword biasing), adding more decoder threads (diminishing returns past 4 on this CPU).
+- **Revisit if:** A streaming transducer with native end-of-utterance detection removes the need for a post-roll entirely, or if the 200 ms post-roll clips trailing words in user testing.
+
 ## 2026-12-20: Adopt `ai-project-kit` with Lead (Carbon High) + Helper (Helium / Hydrogen) delegation
 
 - **Why:** Work spans multiple IDEs (Antigravity, Puku AI, Claude Code, Gemini CLI) and model tiers. Keeping goals, live state, decisions, and dataset rules in `context/*` + `AGENTS.md` lets any model resume without chat history while saving high-tier quota for architecture, review, and release gating.

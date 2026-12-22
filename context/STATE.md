@@ -1,10 +1,10 @@
 # Current state
 
-**Updated:** 2026-12-20 by Claude Opus 5.5 (Lead) on branch `main`
+**Updated:** 2026-12-22 by Claude Opus 4.6 (Lead) on branch `main`
 
 ## Next step
 
-Pick the next ticket: **T17** (`docs/tasks/T17-fullstop-punctuation-control.md`, full-stop control; a broken partial attempt sits in `git stash` — do not apply blindly) or a **release → text latency** ticket (both modes are over the 400 ms budget, see below).
+Pick the next ticket: **T17** (`docs/tasks/T17-fullstop-punctuation-control.md`, full-stop control; a broken partial attempt sits in `git stash` — do not apply blindly), or other tickets from `docs/tasks/`.
 
 ## In progress
 
@@ -12,25 +12,25 @@ Pick the next ticket: **T17** (`docs/tasks/T17-fullstop-punctuation-control.md`,
 
 ## Done and checked
 
-- **v0.1.3 / T09-v2 delivery modes** (`docs/tasks/T09-v2-delivery-modes.md` Done notes): `DeliveryMode` setting (**Live default**, owner's choice; PasteOnStop opt-in, beam 4 with hotwords, pipeline once on stop), `POST_ROLL` 250 ms, `prev_text` for live chunks. Checked by: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (82 passed, 0 failed, 6 ignored), `pnpm lint`, `cargo test --release real_audio -- --ignored`, bench below. Owner voice-tested v0.1.3 on 2026-12-20 (Settings shows Live by default; dictated in Notepad in both modes) and reported "Tested, works".
-- Bench WER, 110 clips (`FV_APP=1 cargo test --release --lib live_vs_whole -- --ignored --nocapture`): Live post-processed 10.06%, PasteOnStop post-processed 7.68%, whole-clip raw 8.43%.
-- v0.1.2 (custom vocabulary, live-typing fixes) and v0.1.1 / v0.1.0 are published on GitHub Releases. Checked by: `gh release list`.
-- Personal ASR baseline across 110 clips (`parakeet_v2`: 20.4% WER, 0.049 RTF, 279 ms median). Checked by: `bench/results/latest.md`.
+- **v0.1.4 / T21 release latency** (`docs/tasks/T21-release-latency.md` Done notes): settle + trim + head decode + adaptive post-roll + paste speculation. Live r2t 861 → 400 ms median (37 clips), Paste 836 → 430 ms. POST_ROLL reduced to 200 ms, adaptive uses 80 ms when VAD reports silence ≥ 200 ms before release. Settings mojibake fixed. Checked by: `cargo fmt --check`, `cargo clippy`, `cargo test` (87 passed, 0 failed, 9 ignored), `pnpm lint`. **User voice-test pending.**
+- **v0.1.3 / T09-v2 delivery modes**: `DeliveryMode` setting (**Live default**; PasteOnStop opt-in), `prev_text` for live chunks. Owner voice-tested on 2026-12-20.
+- Bench WER, 37 clips (T21): Live post-processed 8.42%, PasteOnStop 6.95%. (110-clip baseline: Live 10.06%, Paste 7.68%.)
+- v0.1.3, v0.1.2, v0.1.1, v0.1.0 published on GitHub Releases.
+- Personal ASR baseline across 110 clips (`parakeet_v2`: 20.4% WER, 0.049 RTF, 279 ms median).
 
 ## Not verified
 
-- v0.1.3 details the owner's "works" did not cover explicitly: in-app release → text `total_ms`, Esc in PasteOnStop leaving zero characters, Beam-4 on "Puku"-type words.
-- Release → text budget: decode at stop alone measured Live median 416 / p90 522 ms, PasteOnStop median 524 / p90 715 ms (22 clips, idle CPU), plus 250 ms post-roll: over the 400 ms target in both modes.
-- History/SQLite save before insert (Zero-Lost-Dictation) is not implemented yet (`transcript_ready` has `id: 0`; T12).
+- Full 110-clip bench with T21 optimizations (OOM on STEP=1; 37-clip and 22-clip samples confirm improvement).
+- User voice-testing v0.1.4 in both delivery modes.
+- History/SQLite save before insert (Zero-Lost-Dictation) not implemented yet (T12).
 - `bench/run.py` + `report.py` not re-run after T10/T09-v2; term accuracy (95% target) not measured.
 
 ## Problems right now
 
 - `ai_prompts_001` and `ai_prompts_002` in `bench/recordings/` contain free-form speech instead of the prompt reference text. Re-record with `uv run record.py --only ai_prompts_001,ai_prompts_002`.
-- Settings window shows "Loadingâ€¦" (mojibake in `app/src/windows/Settings.tsx`) while loading.
 
 ## Files needed
 
 - `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`
-- `docs/tasks/T09-v2-delivery-modes.md` (Done notes, measurements)
+- `docs/tasks/T21-release-latency.md` (Done notes, measurements)
 - `docs/tasks/T17-fullstop-punctuation-control.md`

@@ -9,6 +9,8 @@ export type InsertMode = "paste" | "type";
 export type DeliveryMode = "live" | "paste_on_stop";
 export type LlmProvider = "off" | "ollama" | "claude";
 export type LlmMode = "light" | "prompt";
+/** What to do with the period at the end of an utterance. */
+export type TrailingPeriodMode = "auto" | "always" | "never";
 
 export interface DictEntry {
   from: string;
@@ -43,6 +45,8 @@ export interface Settings {
   default_pack_on: boolean;
   llm: LlmConfig;
   start_with_windows: boolean;
+  /** What to do with the period at the end of an utterance. */
+  trailing_period: TrailingPeriodMode;
 }
 
 export interface MicInfo {

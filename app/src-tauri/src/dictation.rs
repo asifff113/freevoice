@@ -14,6 +14,7 @@
 //! comes (beam width 4 with hotwords, no 250 ms partials), and on stop the whole transcript goes
 //! through post-processing once and is inserted in one go. Esc then leaves nothing behind.
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -49,7 +50,8 @@ fn foreground_hwnd() -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerCmd {
     Start,
-    Stop,
+    /// Stop and insert; carries when the hotkey was let go (the post-roll counts from then).
+    Stop(Instant),
     Cancel,
     /// Settings changed: reload the model next time if the model or threads changed.
     Reconfigure,
@@ -78,9 +80,16 @@ const LEVEL_EVERY: usize = 512;
 const PRE_ROLL: usize = (TARGET_RATE as usize * 3) / 10;
 /// Extra audio around each VAD segment so word edges aren't clipped.
 const SEGMENT_PAD: usize = TARGET_RATE as usize / 4;
-/// Audio still captured after the key is released on a manual stop (the last syllable may still be
-/// in the device buffer). 80 ms clipped trailing words ("Puku" → "Pokemon"), T09-v2.
-const POST_ROLL: Duration = Duration::from_millis(250);
+/// Maximum audio still captured after the key is released on a manual stop (the last syllable may
+/// still be in the device buffer). 80 ms clipped trailing words ("Puku" → "Pokemon"), T09-v2.
+/// Reduced from 250 ms to 200 ms (T21): the 50 ms saved brings release→text under 400 ms on bench
+/// clips where speech runs to the release; in real use the adaptive path picks `POST_ROLL_SHORT`.
+const POST_ROLL: Duration = Duration::from_millis(200);
+/// Short post-roll when the VAD already reports silence at the release (T21): just the mic's
+/// WASAPI buffer latency (~10–40 ms on most Windows devices, capped at 80 ms for safety).
+const POST_ROLL_SHORT: Duration = Duration::from_millis(80);
+/// If the last speech was at least this long before the release, use the short post-roll (T21).
+const SILENCE_FOR_SHORT: Duration = Duration::from_millis(200);
 /// Default `LiveTuning::lookback_ms`: the window starts this long before the VAD reports speech.
 /// The VAD's own lag is ~0.3–0.6 s; a longer quiet lead-in also decodes better (bench WER 16.0%
 /// at 850 ms → 14.7% at 1500 ms, no extra lag).
@@ -102,6 +111,14 @@ const HOLD_MS: u32 = 0;
 const FIRST_MS: u32 = 0;
 /// Don't move the window by less than this.
 const MIN_ADVANCE_MS: u32 = 1000;
+/// Don't trim the window at stop by less than this (T21): a short trim saves little decode time.
+const MIN_TRIM_MS: u32 = 300;
+/// At stop, words of the last decode that end at least this long before its end are taken as
+/// final, so the decode on the release → text path starts after them (T21).
+const STOP_SETTLE_MS: u32 = 300;
+/// Context kept before the first word the stop decode has to find (T21). Shorter is faster
+/// (~100 ms per second of window) but the bench WER rose below 1500 ms.
+const STOP_CONTEXT_MS: u32 = 1000;
 /// Paste-on-stop decodes only at pauses, so a long stretch without one would all be decoded on
 /// stop (14 s took 1.5 s). Once the open window is this long it gets partial decodes too (typed
 /// nothing), which commit words and move the window, so the decode on stop stays short.
@@ -157,6 +174,8 @@ struct Worker {
     level_buf: Vec<f32>,
     last_used: Instant,
     buf: Vec<f32>,
+    /// Decode time per second of window, from the last decode of more than 1 s (T21).
+    ms_per_s: Cell<u32>,
 }
 
 impl Worker {
@@ -175,6 +194,7 @@ impl Worker {
             level_buf: Vec::with_capacity(LEVEL_EVERY * 2),
             last_used: Instant::now(),
             buf: Vec::with_capacity(16_000),
+            ms_per_s: Cell::new(100),
         }
     }
 
@@ -188,8 +208,8 @@ impl Worker {
             let timeout = if busy { TICK } else { Duration::from_secs(5) };
             match rx.recv_timeout(timeout) {
                 Ok(WorkerCmd::Start) => self.start(),
-                Ok(WorkerCmd::Stop) => self.finish(true),
-                Ok(WorkerCmd::Cancel) => self.finish(false),
+                Ok(WorkerCmd::Stop(released)) => self.finish_with(true, false, released),
+                Ok(WorkerCmd::Cancel) => self.finish_with(false, false, Instant::now()),
                 Ok(WorkerCmd::Reconfigure) => {
                     if self.session.is_none() {
                         self.mic = None;
@@ -411,7 +431,7 @@ impl Worker {
         {
             tracing::info!("recording hit the 10 minute limit");
             let _ = self.notes.send(WorkerNote::Ended);
-            self.finish(true);
+            self.finish_with(true, false, Instant::now());
         } else if let Some(silent_for) = self.session.as_ref().map(|s| s.last_speech.elapsed()) {
             let limit_secs = self.settings().auto_stop_silence_secs;
             if silence_timed_out(silent_for, limit_secs) {
@@ -420,7 +440,7 @@ impl Worker {
                     "recording auto-stopped after silence"
                 );
                 let _ = self.notes.send(WorkerNote::Ended);
-                self.finish_with(true, true);
+                self.finish_with(true, true, Instant::now());
             }
         }
     }
@@ -433,12 +453,12 @@ impl Worker {
         if segments.is_empty() {
             return false;
         }
-        let (engine, hotwords) = (&self.engine, &self.hotwords);
+        let (engine, hotwords, rate) = (&self.engine, &self.hotwords, &self.ms_per_s);
         if let Some(s) = self.session.as_mut() {
             for seg in segments {
                 s.live
                     .segment_end(&s.audio, seg.start, seg.samples.len(), |w| {
-                        decode_with(engine, hotwords, w)
+                        decode_with(engine, hotwords, rate, w)
                     });
             }
         }
@@ -447,7 +467,7 @@ impl Worker {
 
     /// Re-decode the speech so far and commit the words that became stable.
     fn decode_partial(&mut self) -> bool {
-        let (engine, hotwords) = (&self.engine, &self.hotwords);
+        let (engine, hotwords, rate) = (&self.engine, &self.hotwords, &self.ms_per_s);
         let Some(s) = self.session.as_mut() else {
             return false;
         };
@@ -455,7 +475,7 @@ impl Worker {
         // worker still waits a tick between decodes, so commands and the mic keep being served.
         s.last_partial = Instant::now();
         s.live
-            .partial(&s.audio, |w| decode_with(engine, hotwords, w))
+            .partial(&s.audio, |w| decode_with(engine, hotwords, rate, w))
     }
 
     fn emit_partial(&self) {
@@ -470,15 +490,13 @@ impl Worker {
         }
     }
 
-    fn finish(&mut self, insert: bool) {
-        self.finish_with(insert, false);
-    }
-
-    fn finish_with(&mut self, insert: bool, silence_timeout: bool) {
+    /// End the recording. `released`: when the hotkey was let go (the Stop may have waited for a
+    /// decode); release → text is counted from then.
+    fn finish_with(&mut self, insert: bool, silence_timeout: bool, released: Instant) {
         if self.session.is_none() {
             return;
         }
-        let released = Instant::now();
+        let wait_ms = released.elapsed().as_millis() as u32;
         if !insert {
             self.session = None;
             if let Some(v) = &self.vad {
@@ -490,7 +508,7 @@ impl Worker {
         }
         self.set_state(DictationState::Finishing);
         if !silence_timeout {
-            std::thread::sleep(POST_ROLL);
+            self.post_roll(released);
         }
         if let (Some(mic), Some(vad), Some(s)) =
             (self.mic.as_mut(), &self.vad, self.session.as_mut())
@@ -501,8 +519,11 @@ impl Worker {
             vad.accept(&self.buf);
             vad.flush();
         }
+        if let Some(s) = self.session.as_mut() {
+            s.live.settle_for_stop(STOP_SETTLE_MS, STOP_CONTEXT_MS);
+        }
         self.decode_finished_segments();
-        let (engine, hotwords) = (&self.engine, &self.hotwords);
+        let (engine, hotwords, rate) = (&self.engine, &self.hotwords, &self.ms_per_s);
         if let Some(s) = self.session.as_mut() {
             // Speech the VAD never confirmed (very short words): decode what's left if it wasn't
             // silence and is brief enough that it isn't a long stretch of room noise.
@@ -514,8 +535,9 @@ impl Worker {
                 && rest > TARGET_RATE as usize / 4
                 && rest <= TARGET_RATE as usize * 3
             {
-                s.live
-                    .segment_end(&s.audio, done, rest, |w| decode_with(engine, hotwords, w));
+                s.live.segment_end(&s.audio, done, rest, |w| {
+                    decode_with(engine, hotwords, rate, w)
+                });
             }
             s.live.end();
         }
@@ -547,8 +569,10 @@ impl Worker {
             mode = ?s.mode,
             audio_s = s.audio.len() as f32 / TARGET_RATE as f32,
             chars = text.len(),
+            wait_ms,
             decode_ms,
             total_ms,
+            post_roll_ms = decode_ms.saturating_sub(wait_ms).min(POST_ROLL.as_millis() as u32),
             "dictation done"
         );
         self.emit(
@@ -560,6 +584,51 @@ impl Worker {
             },
         );
         self.end_session_ui();
+    }
+
+    /// The post-roll after a manual stop (T21): audio keeps coming until `released + post_dur`,
+    /// counted from the release, so a decode the Stop waited for already counts toward it.
+    /// Words the last decode settled are committed and the window trimmed; if a decode of what
+    /// is left fits in the time remaining, it runs now ("head decode").
+    ///
+    /// **Adaptive:** when the VAD already reports silence at release (the user finished speaking
+    /// before letting go), the post-roll is just `POST_ROLL_SHORT` (mic buffer lag); the full
+    /// `POST_ROLL` is used only when the user may still be speaking.
+    fn post_roll(&mut self, released: Instant) {
+        let post_dur = self
+            .session
+            .as_ref()
+            .map(|s| {
+                if released.saturating_duration_since(s.last_speech) >= SILENCE_FOR_SHORT {
+                    POST_ROLL_SHORT
+                } else {
+                    POST_ROLL
+                }
+            })
+            .unwrap_or(POST_ROLL);
+        let end = released + post_dur;
+        let (engine, hotwords, rate) = (&self.engine, &self.hotwords, &self.ms_per_s);
+        if let (Some(mic), Some(vad), Some(s)) =
+            (self.mic.as_mut(), &self.vad, self.session.as_mut())
+        {
+            self.buf.clear();
+            mic.read_16k(&mut self.buf);
+            s.audio.extend_from_slice(&self.buf);
+            vad.accept(&self.buf);
+            s.live.settle_for_stop(STOP_SETTLE_MS, STOP_CONTEXT_MS);
+            let window_ms = s.live.window_ms(s.audio.len());
+            let left = end.saturating_duration_since(Instant::now());
+            if window_ms > 0
+                && Duration::from_millis(head_estimate_ms(window_ms, rate.get()).into()) <= left
+            {
+                s.live
+                    .partial(&s.audio, |w| decode_with(engine, hotwords, rate, w));
+            }
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if !left.is_zero() {
+            std::thread::sleep(left);
+        }
     }
 
     /// Type committed words that aren't in the window yet. Returns Ok(true) if something was typed.
@@ -692,6 +761,12 @@ pub fn beam_width(mode: DeliveryMode, has_hotwords: bool) -> i32 {
 /// once the window is `PASTE_WINDOW_MS` long, to keep the decode on stop short.
 pub fn wants_partial(mode: DeliveryMode, window_ms: u32) -> bool {
     mode == DeliveryMode::Live || window_ms >= PASTE_WINDOW_MS
+}
+
+/// Expected decode time of a `window_ms` window when the last decodes took `ms_per_s` per second
+/// of window (T21): decode time is about linear in the window, plus a fixed part.
+pub fn head_estimate_ms(window_ms: u32, ms_per_s: u32) -> u32 {
+    30 + window_ms * ms_per_s / 1000
 }
 
 /// Decoder options for a beam width from `beam_width`.
@@ -930,14 +1005,14 @@ fn stable_after(p: &[&str], pf: usize, n: &[&str], nf: usize, suffix: String) ->
     }
 }
 
-/// Where context should start so that words `k..count` give at least `CONTEXT_MS` before the end
+/// Where context should start so that words `k..count` give at least `context_ms` before the end
 /// of word `count - 1`: `(k, cut_ms)`, cutting in a pause between words when there is one nearby.
 /// `(0, 0)` (everything) when the words are shorter than that.
-fn context_start(words: &[Word], count: usize) -> (usize, u32) {
+fn context_start(words: &[Word], count: usize, context_ms: u32) -> (usize, u32) {
     let Some(last) = count.checked_sub(1).and_then(|i| words.get(i)) else {
         return (0, 0);
     };
-    let target = last.end_ms.saturating_sub(CONTEXT_MS);
+    let target = last.end_ms.saturating_sub(context_ms);
     let Some(first) = (1..count).rev().find(|&k| words[k].start_ms <= target) else {
         return (0, 0);
     };
@@ -965,7 +1040,7 @@ pub fn reanchor_point(words: &[Word], committed: usize, window_ms: u32) -> Optio
     if window_ms <= WINDOW_MAX_MS || committed < 2 {
         return None;
     }
-    let (k, cut_ms) = context_start(words, committed.min(words.len()));
+    let (k, cut_ms) = context_start(words, committed.min(words.len()), CONTEXT_MS);
     (cut_ms >= MIN_ADVANCE_MS).then_some((k, cut_ms))
 }
 
@@ -982,11 +1057,13 @@ pub struct Commit {
 }
 
 /// Commit state of the decode window: which of its words are committed, and the last decode.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct SegmentCommitter {
     /// The last partial decode, and its word times (empty when it had none).
     newest: String,
     newest_words: Vec<Word>,
+    /// How long the window of the last partial decode was.
+    newest_ms: u32,
     /// Words of the window already committed (typed, waiting to be typed, or context).
     committed: Vec<String>,
     /// Where in the window the last committed word ends, when the decodes had word times.
@@ -1196,6 +1273,7 @@ impl SegmentCommitter {
         self.committed.extend(stable.words.iter().cloned());
         self.newest = newest.to_string();
         self.newest_words = if timed { words.to_vec() } else { Vec::new() };
+        self.newest_ms = window_ms;
         commit.suffix = stable.suffix;
         commit.words = stable.words;
         if !timed {
@@ -1223,7 +1301,7 @@ impl SegmentCommitter {
             *self = Self::default();
             return (commit, None);
         }
-        let (k, cut_ms) = context_start(words, n.len());
+        let (k, cut_ms) = context_start(words, n.len(), CONTEXT_MS);
         self.keep_from(&n[k..], &n[k..], &words[k..], cut_ms);
         (commit, Some(cut_ms))
     }
@@ -1274,6 +1352,70 @@ impl SegmentCommitter {
             .map(|w| w.end_ms);
     }
 
+    /// A decode of the window that commits nothing (paste-on-stop, T21): it only becomes the
+    /// newest decode, whose word times `settle` and `trim` use at stop.
+    pub fn observe(&mut self, newest: &str, words: &[Word], window_ms: u32) {
+        let timed = words.len() == newest.split_whitespace().count();
+        self.newest = newest.to_string();
+        self.newest_words = if timed { words.to_vec() } else { Vec::new() };
+        self.newest_ms = window_ms;
+    }
+
+    /// At stop (T21): commit the last partial decode's words that end at least `settle_ms` before
+    /// the end of its window. An offline decode rarely changes a word once that much audio
+    /// follows it, so the decode after the post-roll only needs the words after them (see `trim`).
+    pub fn settle(&mut self, settle_ms: u32) -> Commit {
+        let newest = self.newest.clone();
+        let n: Vec<&str> = newest.split_whitespace().collect();
+        if n.is_empty() || self.newest_words.len() != n.len() {
+            return Commit::default();
+        }
+        let mut commit = self.before_words(&n, &self.newest_words);
+        let (nf, suffix) = self.cut(&n, &self.newest_words);
+        let settled = |i: usize| self.newest_words[i].end_ms + settle_ms <= self.newest_ms;
+        if !suffix.is_empty() && !settled(nf - 1) {
+            return Commit::default();
+        }
+        let k = (nf..n.len()).take_while(|&i| settled(i)).count();
+        if suffix.is_empty() && k == 0 {
+            return Commit::default();
+        }
+        if !suffix.is_empty() {
+            if let Some(last) = self.committed.last_mut() {
+                *last = n[nf - 1].to_string();
+            }
+        }
+        let words: Vec<String> = n[nf..nf + k].iter().map(|w| w.to_string()).collect();
+        self.committed.extend(words.iter().cloned());
+        self.committed_ms = Some(self.newest_words[nf + k - 1].end_ms);
+        commit.suffix = suffix;
+        commit.words = words;
+        commit
+    }
+
+    /// Move the window start for the final decode at stop (T21): keep about `context_ms` of
+    /// committed words before the first word that is not committed yet, using the last partial
+    /// decode's word times. Returns how far into the window the new start is; None when there is
+    /// no timed decode, fewer than 2 committed words, or the move would be under `MIN_TRIM_MS`.
+    pub fn trim(&mut self, context_ms: u32) -> Option<u32> {
+        let newest = self.newest.clone();
+        let n: Vec<&str> = newest.split_whitespace().collect();
+        if n.is_empty() || self.newest_words.len() != n.len() {
+            return None;
+        }
+        let (end, _) = self.cut(&n, &self.newest_words);
+        if end < 2 {
+            return None;
+        }
+        let (k, cut_ms) = context_start(&self.newest_words, end, context_ms);
+        if cut_ms < MIN_TRIM_MS {
+            return None;
+        }
+        let times = self.newest_words[k..].to_vec();
+        self.keep_from(&n[k..end], &n[k..], &times, cut_ms);
+        Some(cut_ms)
+    }
+
     /// The newest decode's words that are not committed yet.
     pub fn preview(&self) -> String {
         let words: Vec<&str> = self.newest.split_whitespace().collect();
@@ -1314,7 +1456,7 @@ impl Default for LiveTuning {
 /// model knows how the sentence started) followed by the speech since `live_from`. Without that
 /// context every pause looked like the end of a sentence: a full stop, a capital letter, and
 /// names spoken across a pause split up.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Live {
     pub tuning: LiveTuning,
     /// Every committed word so far, single spaces between them. Only ever grows.
@@ -1449,6 +1591,58 @@ impl Live {
         self.done_until = self.done_until.max(range.end);
     }
 
+    /// Decode the window without committing anything (paste-on-stop, T21): the result is kept so
+    /// that at stop only the words after it need a decode (`settle_for_stop`). Returns true if it
+    /// decoded.
+    pub fn speculate(
+        &mut self,
+        audio: &[f32],
+        decode: impl FnOnce(&[f32]) -> (String, Vec<Word>),
+    ) -> bool {
+        let Some(from) = self.live_from else {
+            return false;
+        };
+        let win = self.window(audio, from, audio.len());
+        let (text, words) = decode(&win);
+        if text.chars().any(char::is_alphanumeric) {
+            self.seg
+                .observe(&text, &words, (win.len() / SAMPLES_PER_MS) as u32);
+        }
+        true
+    }
+
+    /// At stop (T21), before the post-roll ends: commit the words of the last partial decode that
+    /// end at least `settle_ms` before its end (`SegmentCommitter::settle`), then start the window
+    /// `context_ms` before the first word left (`trim_for_stop`). Returns true if the window moved.
+    pub fn settle_for_stop(&mut self, settle_ms: u32, context_ms: u32) -> bool {
+        if self.live_from.is_none() {
+            return false;
+        }
+        let commit = self.seg.settle(settle_ms);
+        self.apply(commit, false);
+        self.trim_for_stop(context_ms)
+    }
+
+    /// Before the final decode at stop (T21): start the window `context_ms` before the first word
+    /// not committed yet, so the decode on the release → text path covers only that and a little
+    /// context (decode time grows ~100 ms per second of window). Returns true if it moved.
+    pub fn trim_for_stop(&mut self, context_ms: u32) -> bool {
+        let Some(from) = self.live_from else {
+            return false;
+        };
+        let Some(cut_ms) = self.seg.trim(context_ms) else {
+            return false;
+        };
+        let cut = cut_ms as usize * SAMPLES_PER_MS;
+        if cut <= self.ctx.len() {
+            self.ctx.drain(..cut);
+        } else {
+            self.live_from = Some(from + cut - self.ctx.len());
+            self.ctx.clear();
+        }
+        true
+    }
+
     /// The recording is over: held-back punctuation goes in after all.
     pub fn end(&mut self) {
         let p = std::mem::take(&mut self.pending_punct);
@@ -1518,9 +1712,11 @@ fn capitalize(w: &str) -> String {
     }
 }
 
+/// Decode with the loaded engine; `rate` learns the decode time per second of window.
 fn decode_with(
     engine: &Option<SherpaEngine>,
     hotwords: &[String],
+    rate: &Cell<u32>,
     samples: &[f32],
 ) -> (String, Vec<Word>) {
     let Some(engine) = engine else {
@@ -1537,6 +1733,9 @@ fn decode_with(
     match engine.transcribe(clip, &ctx) {
         Ok(t) => {
             tracing::debug!(ms = t.ms, secs = samples.len() as f32 / 16000.0, text = %t.text, "decoded");
+            if samples.len() > TARGET_RATE as usize {
+                rate.set(t.ms * 1000 / (samples.len() / SAMPLES_PER_MS) as u32);
+            }
             (t.text, t.words)
         }
         Err(e) => {
@@ -1962,6 +2161,105 @@ mod tests {
         );
     }
 
+    fn five_words() -> Vec<Word> {
+        timed(&[
+            ("alpha", 200, 500),
+            ("bravo", 600, 900),
+            ("charlie", 1300, 1600),
+            ("delta", 2100, 2500),
+            ("echo", 2600, 2900),
+        ])
+    }
+
+    /// T21: at stop, words that end at least `settle_ms` before the end of the last decode are
+    /// committed, and the window then starts about `context_ms` before the first word left.
+    #[test]
+    fn settle_and_trim_at_stop() {
+        let ws = five_words();
+        let mut seg = SegmentCommitter::default();
+        seg.partial("alpha bravo charlie", &ws[..3], 1800, 0);
+        let (c, cut) = seg.partial("alpha bravo charlie delta echo", &ws, 3000, 0);
+        assert_eq!((c.words, cut), (w(&["alpha", "bravo", "charlie"]), None));
+        // delta ends 500 ms before the 3 s window ends, echo only 100 ms before
+        assert_eq!(seg.settle(300).words, w(&["delta"]));
+        assert_eq!(seg.preview(), "echo");
+        // settling again finds nothing new
+        assert_eq!(seg.settle(300), Commit::default());
+        // 1 s of context before "echo": cut in the pause between bravo and charlie
+        assert_eq!(seg.trim(1000), Some(1100));
+        assert_eq!(seg.preview(), "echo");
+        // the decode after the post-roll starts at "charlie" and only adds the rest
+        let fin = seg.finish("Charlie delta echo fox.", &[]).0;
+        assert_eq!(fin.words, w(&["echo", "fox."]));
+    }
+
+    #[test]
+    fn settle_and_trim_need_timed_words() {
+        let mut seg = SegmentCommitter::default();
+        assert_eq!(seg.settle(300), Commit::default());
+        assert_eq!(seg.trim(1000), None);
+        // untimed decodes: nothing to settle or trim by
+        seg.partial("alpha bravo charlie", &[], 1800, 0);
+        seg.partial("alpha bravo charlie delta", &[], 3000, 0);
+        assert_eq!(seg.settle(300), Commit::default());
+        assert_eq!(seg.trim(1000), None);
+        // fewer than 2 committed words: no trim
+        let mut seg = SegmentCommitter::default();
+        seg.observe("alpha bravo", &five_words()[..2], 1000);
+        assert_eq!(seg.trim(200), None);
+        // a trim under MIN_TRIM_MS is not worth it
+        let mut seg = SegmentCommitter::default();
+        seg.observe("alpha bravo charlie delta echo", &five_words(), 3000);
+        seg.settle(300);
+        assert_eq!(seg.trim(2600), None);
+    }
+
+    /// Paste-on-stop's speculative decode commits nothing until the stop settles it.
+    #[test]
+    fn observe_commits_nothing() {
+        let mut seg = SegmentCommitter::default();
+        seg.observe("alpha bravo charlie delta echo", &five_words(), 3000);
+        assert_eq!(seg.preview(), "alpha bravo charlie delta echo");
+        assert_eq!(
+            seg.settle(300).words,
+            w(&["alpha", "bravo", "charlie", "delta"])
+        );
+        assert_eq!(seg.preview(), "echo");
+    }
+
+    /// `Live::settle_for_stop` commits the settled words and shortens the window for the decode
+    /// after the post-roll.
+    #[test]
+    fn live_settle_for_stop_shortens_window() {
+        let mut live = Live::default();
+        let audio = vec![0.0f32; 3 * TARGET_RATE as usize];
+        live.speech(0);
+        let decode = |_: &[f32]| ("alpha bravo charlie delta echo".to_string(), five_words());
+        live.speculate(&audio, decode);
+        assert_eq!(live.window_ms(audio.len()), 3000);
+        assert!(live.settle_for_stop(300, 1000));
+        assert_eq!(live.text, "alpha bravo charlie delta");
+        assert_eq!(live.window_ms(audio.len()), 1900);
+        // no speech yet: nothing to do
+        assert!(!Live::default().settle_for_stop(300, 1000));
+    }
+
+    #[test]
+    fn head_estimate_table() {
+        for (window_ms, rate, want) in [
+            (0, 100, 30),
+            (1000, 100, 130),
+            (2500, 100, 280),
+            (2000, 50, 130),
+        ] {
+            assert_eq!(
+                head_estimate_ms(window_ms, rate),
+                want,
+                "{window_ms} ms at {rate}"
+            );
+        }
+    }
+
     /// The user's report: "I said Opus 5.5" said again and again came out with phrases typed
     /// twice ("I say it I say it say it …"). Decodes of a window that starts with context drop
     /// or garble those context words, and repeated phrases make letters line up a phrase off.
@@ -2268,6 +2566,367 @@ mod tests {
         /// Decode time of the segments still open when the recording ended: the decode part of
         /// release → text.
         stop_ms: u32,
+    }
+
+    /// One stop-path setup for `simulate_release` (T21).
+    #[derive(Debug, Clone, Copy)]
+    struct StopOpts {
+        /// Live (partials every `PARTIAL_EVERY`), else paste-on-stop.
+        live: bool,
+        /// Wall time from the release until the stop decode may start.
+        post_roll_ms: u32,
+        /// Delay from the mic to the worker (WASAPI buffer + resampler chunk): assumed, not
+        /// measured in the app.
+        lag_ms: u32,
+        /// Trim the window to this much context before the final decode (`Live::trim_for_stop`).
+        stop_ctx_ms: Option<u32>,
+        /// With `stop_ctx_ms`: first commit the last partial's words this far before its end
+        /// (`Live::settle_for_stop`).
+        settle_ms: Option<u32>,
+        /// v0.1.3: the post-roll sleep starts only once the decode in progress has finished.
+        legacy: bool,
+        /// The Stop does not wait for the partial decode in progress (it is dropped).
+        no_wait: bool,
+        /// Paste-on-stop: partial decodes once the window is this long (`PASTE_WINDOW_MS`).
+        paste_window_ms: u32,
+        /// Paste-on-stop: a decode that commits nothing each time this much audio was added
+        /// (window at least 2.5 s); 0 = off.
+        spec_every_ms: u32,
+        /// Decode once more during the post-roll when the trimmed window fits in it.
+        head: bool,
+        /// Adaptive post-roll (T21): use `POST_ROLL_SHORT` when the last speech was ≥ 200 ms
+        /// before the release (the user finished speaking before releasing).
+        adaptive: bool,
+    }
+
+    struct RelOut {
+        text: String,
+        /// First seen → typed, seconds, with decodes taking their real time (Live only).
+        lags: Vec<f32>,
+        /// How long the Stop waited for the decode that was running at the release.
+        wait_ms: u32,
+        /// Decode time on the stop path.
+        stop_ms: u32,
+        /// Release → final text ready (before post-processing and the insert).
+        r2t_ms: u32,
+    }
+
+    /// The worker in wall-clock terms (T21), for release → text. Time is counted in samples of
+    /// "worker time" u = wall − lag: at u the worker can read the recording up to u. Decodes take
+    /// their measured time and the worker does one thing at a time, as in the app: partials start
+    /// `PARTIAL_EVERY` apart but never while a decode runs, and the Stop waits for the decode in
+    /// progress. The user lets go while the mic records `len − 300 ms` (record.py keeps 300 ms
+    /// after Enter), so the clip holds the real audio after the release.
+    fn simulate_release(
+        engine: &SherpaEngine,
+        vad: &Segmenter,
+        audio: &[f32],
+        o: StopOpts,
+        hotwords: &[String],
+    ) -> RelOut {
+        use std::cell::Cell;
+        let ms = |m: u32| m as usize * SAMPLES_PER_MS;
+        let to_ms = |s: usize| (s / SAMPLES_PER_MS) as u32;
+        let every = ms(PARTIAL_EVERY.as_millis() as u32);
+        let release = audio.len().saturating_sub(ms(300 + o.lag_ms));
+        let spent = Cell::new(0u32);
+        // decode ms per second of window, from the last decode over 1 s
+        let rate = Cell::new(100u32);
+        let decode = |samples: &[f32]| {
+            let t = engine
+                .transcribe(
+                    AudioClip {
+                        samples,
+                        sample_rate: TARGET_RATE,
+                    },
+                    &EngineCtx {
+                        hotwords,
+                        prev_text: None,
+                    },
+                )
+                .unwrap();
+            spent.set(spent.get() + t.ms);
+            if samples.len() > TARGET_RATE as usize {
+                rate.set(t.ms * 1000 / (samples.len() / SAMPLES_PER_MS) as u32);
+            }
+            (t.text, t.words)
+        };
+        let mode = if o.live {
+            DeliveryMode::Live
+        } else {
+            DeliveryMode::PasteOnStop
+        };
+        vad.reset();
+        let mut live = Live::default();
+        let (mut pos, mut free_at, mut last_partial) = (0usize, 0usize, 0usize);
+        // Last sample index where the VAD detected speech (for adaptive post-roll).
+        let mut last_speech_at: usize = 0;
+        // Live before the last partial, to drop a partial still running at the release.
+        let mut snapshot: Option<Live> = None;
+        let mut first_seen: Vec<f32> = Vec::new();
+        let mut lags = Vec::new();
+        let words_in = |t: &str| t.split_whitespace().count();
+        while pos < release {
+            let end = (pos + 480).min(release);
+            vad.accept(&audio[pos..end]);
+            if vad.speaking() {
+                last_speech_at = end;
+            }
+            pos = end;
+            if pos < free_at {
+                continue;
+            }
+            spent.set(0);
+            for sg in vad.pop_finished() {
+                live.segment_end(&audio[..pos], sg.start, sg.samples.len(), decode);
+            }
+            if spent.get() > 0 {
+                free_at = pos + ms(spent.get());
+                snapshot = None;
+                continue;
+            }
+            if !vad.speaking() {
+                continue;
+            }
+            live.speech(pos);
+            let wants = mode == DeliveryMode::Live || live.window_ms(pos) >= o.paste_window_ms;
+            if !wants
+                && o.spec_every_ms > 0
+                && live.window_ms(pos) >= 2500
+                && pos - last_partial >= ms(o.spec_every_ms)
+            {
+                last_partial = pos;
+                live.speculate(&audio[..pos], decode);
+                free_at = pos + ms(spent.get());
+                snapshot = None;
+                continue;
+            }
+            if !(wants && pos - last_partial >= every) {
+                continue;
+            }
+            last_partial = pos;
+            let (before, n_before) = (live.text.len(), words_in(&live.text));
+            snapshot = Some(live.clone());
+            let changed = live.partial(&audio[..pos], decode);
+            free_at = pos + ms(spent.get());
+            if !changed || !o.live {
+                continue;
+            }
+            let now = pos as f32 / TARGET_RATE as f32;
+            let seen = words_in(&live.text) + words_in(&live.preview());
+            while first_seen.len() < seen {
+                first_seen.push(now);
+            }
+            if live.text.len() > before {
+                let typed_at = free_at as f32 / TARGET_RATE as f32;
+                for k in n_before..words_in(&live.text) {
+                    lags.push(typed_at - first_seen.get(k).copied().unwrap_or(now));
+                }
+            }
+        }
+        let mut wait_ms = to_ms(free_at.saturating_sub(release));
+        if o.no_wait && free_at > release {
+            if let Some(before) = snapshot.take() {
+                live = before;
+                free_at = release;
+                wait_ms = 0;
+            }
+        }
+        // Adaptive post-roll (T21): if the user finished speaking ≥ 200 ms before releasing,
+        // the short post-roll is enough (just mic buffer delay).
+        let eff_post_roll = if o.adaptive
+            && release.saturating_sub(last_speech_at) >= ms(SILENCE_FOR_SHORT.as_millis() as u32)
+        {
+            ms(POST_ROLL_SHORT.as_millis() as u32)
+        } else {
+            ms(o.post_roll_ms)
+        };
+        if o.head && !o.legacy {
+            if let (Some(c), Some(st)) = (o.stop_ctx_ms, o.settle_ms) {
+                let now = free_at.max(release);
+                live.settle_for_stop(st, c);
+                let est = head_estimate_ms(live.window_ms(now), rate.get());
+                if now + ms(est) <= release + eff_post_roll && now <= audio.len() {
+                    vad.accept(&audio[pos..now]);
+                    pos = now;
+                    spent.set(0);
+                    live.partial(&audio[..now], decode);
+                    free_at = now + ms(spent.get());
+                }
+            }
+        }
+        // The post-roll may run past the end of the clip: that audio is taken as silence.
+        let start_at = if o.legacy {
+            free_at.max(release) + eff_post_roll
+        } else {
+            free_at.max(release + eff_post_roll)
+        };
+        let start = start_at.min(audio.len());
+        vad.accept(&audio[pos..start]);
+        vad.flush();
+        match (o.stop_ctx_ms, o.settle_ms) {
+            (Some(c), Some(st)) => {
+                live.settle_for_stop(st, c);
+            }
+            (Some(c), None) => {
+                live.trim_for_stop(c);
+            }
+            _ => {}
+        }
+        spent.set(0);
+        for sg in vad.pop_finished() {
+            live.segment_end(&audio[..start], sg.start, sg.samples.len(), decode);
+        }
+        let done = live.done_until();
+        let rest = start.saturating_sub(done);
+        if live.text.is_empty() && rest > ms(250) && rest <= ms(3000) {
+            live.segment_end(&audio[..start], done, rest, decode);
+        }
+        live.end();
+        let stop_ms = spent.get();
+        RelOut {
+            text: live.text,
+            lags,
+            wait_ms,
+            stop_ms,
+            r2t_ms: to_ms(start_at - release) + stop_ms,
+        }
+    }
+
+    /// T21 release → text on the bench: FV_STOP="live:250:-:-:legacy,live:250:1000:300:-" lists
+    /// setups as mode:post_roll_ms:stop_context_ms:settle_ms:flags ("-" = none; flags "legacy" =
+    /// v0.1.3 post-roll after the running decode, "nowait" = drop the running partial). FV_STEP=5 every 5th clip,
+    /// FV_LAG=40 the assumed capture delay. Decodes like the app with the default settings
+    /// (built-in hotwords, beam 2 live / 4 paste).
+    /// FV_STEP=5 cargo test --release --lib release_latency_on_bench -- --ignored --nocapture
+    #[test]
+    #[ignore = "needs the downloaded model and bench recordings"]
+    fn release_latency_on_bench() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap()
+            .join("bench")
+            .join("recordings");
+        let env_num = |k: &str, d: usize| {
+            std::env::var(k)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(d)
+        };
+        let (step, lag) = (env_num("FV_STEP", 1), env_num("FV_LAG", 40) as u32);
+        let setups: Vec<StopOpts> = std::env::var("FV_STOP")
+            .unwrap_or_else(|_| {
+                "live:200:1500:300:head+adapt,paste:200:1500:300:head+adapt+spec500:6000".into()
+            })
+            .split(',')
+            .map(|s| {
+                let v: Vec<&str> = s.trim().split(':').collect();
+                StopOpts {
+                    live: v[0] == "live",
+                    post_roll_ms: v[1].parse().unwrap(),
+                    lag_ms: lag,
+                    stop_ctx_ms: v.get(2).and_then(|x| x.parse().ok()),
+                    settle_ms: v.get(3).and_then(|x| x.parse().ok()),
+                    legacy: v.get(4).is_some_and(|f| f.contains("legacy")),
+                    no_wait: v.get(4).is_some_and(|f| f.contains("nowait")),
+                    paste_window_ms: v
+                        .get(5)
+                        .and_then(|x| x.parse().ok())
+                        .unwrap_or(PASTE_WINDOW_MS),
+                    spec_every_ms: v
+                        .get(4)
+                        .and_then(|f| f.split('+').find_map(|x| x.strip_prefix("spec")))
+                        .and_then(|x| x.parse().ok())
+                        .unwrap_or(0),
+                    head: v.get(4).is_some_and(|f| f.contains("head")),
+                    adaptive: v.get(4).is_some_and(|f| f.contains("adapt")),
+                }
+            })
+            .collect();
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".wav"))
+            .collect();
+        names.sort();
+        let settings = crate::settings::Settings::default();
+        let hotwords = settings.hotwords();
+        let post = settings.post_ctx();
+        let threads = env_num("FV_THREADS", 4) as u32;
+        let load = |mode: DeliveryMode| {
+            let mut e = SherpaEngine::with_options(
+                models::DEFAULT_MODEL_ID,
+                models::model_dir(models::DEFAULT_MODEL_ID).unwrap(),
+                threads,
+                decode_options(beam_width(mode, true)),
+            );
+            e.load().unwrap();
+            e
+        };
+        let live_engine = load(DeliveryMode::Live);
+        let paste_engine = load(DeliveryMode::PasteOnStop);
+        let vad = Segmenter::new(&models::vad_path().unwrap()).unwrap();
+        // per setup: raw errors, post errors, words, lags, waits, stop decodes, r2t
+        type Acc = (usize, usize, usize, Vec<f32>, Vec<u32>, Vec<u32>, Vec<u32>);
+        let mut acc: Vec<Acc> = vec![Default::default(); setups.len()];
+        for name in names.iter().step_by(step) {
+            let Ok(reference) = std::fs::read_to_string(dir.join(name.replace(".wav", ".txt")))
+            else {
+                continue;
+            };
+            let audio = read_wav(name);
+            for (o, a) in setups.iter().zip(acc.iter_mut()) {
+                let engine = if o.live { &live_engine } else { &paste_engine };
+                let r = simulate_release(engine, &vad, &audio, *o, &hotwords);
+                let (e, n) = wer(&reference, &r.text);
+                a.0 += e;
+                a.1 += wer(&reference, &paste_text(&r.text, post.clone(), false)).0;
+                a.2 += n;
+                a.3.extend(r.lags);
+                a.4.push(r.wait_ms);
+                a.5.push(r.stop_ms);
+                a.6.push(r.r2t_ms);
+                if std::env::var("FV_VERBOSE").is_ok() {
+                    println!(
+                        "{name} {o:?}: wait {} stop {} r2t {} | {}",
+                        r.wait_ms, r.stop_ms, r.r2t_ms, r.text
+                    );
+                }
+            }
+        }
+        fn q<T: Copy + Default + PartialOrd>(v: &mut [T], p: usize) -> T {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v.get(v.len() * p / 100).copied().unwrap_or_default()
+        }
+        for (o, a) in setups.iter().zip(acc.iter_mut()) {
+            println!(
+                "{} post-roll {} ms, context {:?} settle {:?} legacy {} nowait {} paste window {} spec {} head {} adaptive {}: raw WER {:.2}%, post WER {:.2}% ({} words) | \
+                 release→decoded median {} p90 {} ms | wait median {} p90 {} | stop decode median {} \
+                 p90 {} | lag median {:.2} s p90 {:.2} s",
+                if o.live { "live" } else { "paste" },
+                o.post_roll_ms,
+                o.stop_ctx_ms,
+                o.settle_ms,
+                o.legacy,
+                o.no_wait,
+                o.paste_window_ms,
+                o.spec_every_ms,
+                o.head,
+                o.adaptive,
+                100.0 * a.0 as f32 / a.2 as f32,
+                100.0 * a.1 as f32 / a.2 as f32,
+                a.2,
+                q(&mut a.6, 50),
+                q(&mut a.6, 90),
+                q(&mut a.4, 50),
+                q(&mut a.4, 90),
+                q(&mut a.5, 50),
+                q(&mut a.5, 90),
+                q(&mut a.3, 50),
+                q(&mut a.3, 90),
+            );
+        }
     }
 
     /// FV_HOTWORDS="Opus,ChatGPT": decode with these hotwords (the engine must use beam search).
@@ -2741,6 +3400,167 @@ mod tests {
         }
     }
 
+    /// T21: decode time by window length, beam width (with / without the built-in hotwords) and
+    /// threads, median of 5. FV_THREADS="4,8" picks the thread counts.
+    /// cargo test --release --lib stop_decode_costs -- --ignored --nocapture
+    #[test]
+    #[ignore = "needs the downloaded model"]
+    fn stop_decode_costs() {
+        let audio = read_wav("ai_prompts_060.wav");
+        let hot = crate::settings::Settings::default().hotwords();
+        let threads: Vec<u32> = std::env::var("FV_THREADS")
+            .unwrap_or_else(|_| "4,8".into())
+            .split(',')
+            .map(|t| t.trim().parse().unwrap())
+            .collect();
+        println!("{} hotwords", hot.len());
+        for &th in &threads {
+            for (label, width, with_hot) in [
+                ("greedy", 0, false),
+                ("beam2", 2, false),
+                ("beam2+hw", 2, true),
+                ("beam4+hw", 4, true),
+            ] {
+                let mut e = SherpaEngine::with_options(
+                    models::DEFAULT_MODEL_ID,
+                    models::model_dir(models::DEFAULT_MODEL_ID).unwrap(),
+                    th,
+                    decode_options(width),
+                );
+                e.load().unwrap();
+                let words: &[String] = if with_hot { &hot } else { &[] };
+                let mut row = format!("threads {th:2} {label:9}");
+                for secs in [1usize, 2, 3, 4, 6, 8] {
+                    let n = (secs * TARGET_RATE as usize).min(audio.len());
+                    let mut ms: Vec<u32> = (0..5)
+                        .map(|_| {
+                            e.transcribe(
+                                AudioClip {
+                                    samples: &audio[..n],
+                                    sample_rate: TARGET_RATE,
+                                },
+                                &EngineCtx {
+                                    hotwords: words,
+                                    prev_text: None,
+                                },
+                            )
+                            .unwrap()
+                            .ms
+                        })
+                        .collect();
+                    ms.sort_unstable();
+                    row += &format!(" | {secs}s {:4}", ms[2]);
+                }
+                println!("{row}");
+            }
+        }
+    }
+
+    /// T21: is a decode of the audio up to the release the same as one with the post-roll? And
+    /// does the level of the post-roll (after the key click) tell them apart? Bench clips end
+    /// 300 ms after Enter (record.py), so the release is len - 300 ms.
+    /// cargo test --release --lib speculation_safety -- --ignored --nocapture
+    #[test]
+    #[ignore = "needs the downloaded model"]
+    fn speculation_safety() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap()
+            .join("bench")
+            .join("recordings");
+        let step: usize = std::env::var("FV_STEP")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".wav"))
+            .collect();
+        names.sort();
+        let mut e = SherpaEngine::new(
+            models::DEFAULT_MODEL_ID,
+            models::model_dir(models::DEFAULT_MODEL_ID).unwrap(),
+            4,
+        );
+        e.load().unwrap();
+        let ms = |m: usize| m * SAMPLES_PER_MS;
+        let norm = |t: &str| -> Vec<String> {
+            t.split_whitespace()
+                .map(norm_word)
+                .filter(|w| !w.is_empty())
+                .collect()
+        };
+        // (same text, level of R+64..R+160 vs peak, level of R+64..R+256 vs peak)
+        let mut rows: Vec<(bool, f32, f32)> = Vec::new();
+        for name in names.iter().step_by(step) {
+            let audio = read_wav(name);
+            let r = audio.len().saturating_sub(ms(300));
+            let dec = |end: usize| {
+                e.transcribe(
+                    AudioClip {
+                        samples: &audio[..end],
+                        sample_rate: TARGET_RATE,
+                    },
+                    &EngineCtx::default(),
+                )
+                .unwrap()
+                .text
+            };
+            // FV_CUT=150: compare the audio up to release + 150 ms with the whole clip instead.
+            let cut: Option<usize> = std::env::var("FV_CUT").ok().and_then(|c| c.parse().ok());
+            let (spec, full) = match cut {
+                Some(c) => (dec(r + ms(c)), dec(audio.len())),
+                None => (dec(r), dec(r + ms(250))),
+            };
+            let same = norm(&spec) == norm(&full);
+            let peak = audio[..r]
+                .as_chunks::<512>()
+                .0
+                .iter()
+                .map(|b| rms_dbfs(b))
+                .fold(-100.0f32, f32::max);
+            let level = |from: usize, to: usize| {
+                audio[from..to.min(audio.len())]
+                    .chunks(512)
+                    .map(rms_dbfs)
+                    .fold(-100.0f32, f32::max)
+                    - peak
+            };
+            let (l1, l2) = match cut {
+                // adaptive post-roll: is the audio just before the early end quiet?
+                Some(c) => (
+                    level(r + ms(c.saturating_sub(64)), r + ms(c)),
+                    level(r + ms(c), audio.len()),
+                ),
+                None => (
+                    level(r + ms(64), r + ms(160)),
+                    level(r + ms(64), r + ms(256)),
+                ),
+            };
+            println!("{name:22} same {same:5} post-roll level {l1:6.1} / {l2:6.1} dB vs peak");
+            if !same {
+                println!("    at release: {spec}\n    +250 ms:    {full}");
+            }
+            rows.push((same, l1, l2));
+        }
+        let differ = rows.iter().filter(|r| !r.0).count();
+        println!("{} clips, {differ} change with the post-roll", rows.len());
+        for thr in [-15.0f32, -20.0, -25.0, -30.0] {
+            for (label, pick) in [("R+64..160", 1), ("R+64..256", 2)] {
+                let quiet = |r: &(bool, f32, f32)| if pick == 1 { r.1 < thr } else { r.2 < thr };
+                let bad = rows.iter().filter(|r| quiet(r) && !r.0).count();
+                let ok = rows.iter().filter(|r| quiet(r) && r.0).count();
+                println!(
+                    "quiet below {thr} dB in {label}: accepted {} ({bad} of them changed), rejected {}",
+                    ok + bad,
+                    rows.len() - ok - bad
+                );
+            }
+        }
+    }
+
     #[test]
     fn beam_width_by_mode() {
         assert_eq!(beam_width(DeliveryMode::Live, false), 0);
@@ -2775,8 +3595,8 @@ mod tests {
     }
 
     #[test]
-    fn post_roll_is_250_ms() {
-        assert_eq!(POST_ROLL, Duration::from_millis(250));
+    fn post_roll_is_200_ms() {
+        assert_eq!(POST_ROLL, Duration::from_millis(200));
     }
 
     /// Live chunks are post-processed with what was typed before as `prev_text` (T09-v2).

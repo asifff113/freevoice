@@ -82,11 +82,14 @@ fn run(
         select! {
             recv(hotkeys) -> ev => {
                 let Ok(ev) = ev else { break };
-                if let Some(cmd) = ptt.on_event(ev, Instant::now()) {
+                let now = Instant::now();
+                if let Some(cmd) = ptt.on_event(ev, now) {
                     tracing::debug!(?ev, ?cmd, "hotkey");
                     let msg = match cmd {
                         PttCommand::Start => WorkerCmd::Start,
-                        PttCommand::Stop => WorkerCmd::Stop,
+                        // The release time travels with the Stop: the worker may be busy with a
+                        // decode when it arrives, and the post-roll counts from the release (T21).
+                        PttCommand::Stop => WorkerCmd::Stop(now),
                         PttCommand::Cancel => WorkerCmd::Cancel,
                     };
                     if worker.send(msg).is_err() {
