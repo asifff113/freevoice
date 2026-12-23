@@ -22,6 +22,16 @@ Owner, 2026-12-22: "i was using the word "zip" and it could not understand prope
 - Adding "zip" to My words is **not** a fix: lone clips can decode as "zip zip zip zip...", sentences were unchanged,
   and a sentence-initial "Zip" becomes lowercase "zip".
 
+## Owner audio (2026-12-23, `bench/recordings/free_001..007.wav`, free speech)
+- `free_003` reproduces it: the model writes "g file" where the owner most likely said "zip file" (to be confirmed).
+  Same result with greedy, beam 2, beam 4, peak-normalized audio, live and paste.
+- VAD kept that sentence (one 6.1 s segment), so nothing was dropped.
+- Hotwords "zip", "zip file", "ZIP file" + "zip folder" do not change it.
+- The four requested phrases were not recorded as separate takes.
+- Candidate fix: a sound-alike rule "g file" -> "zip file" (table-driven test). It covers only this phrase.
+- The `free_*.txt` references are empty; fill or move them before the next bench run, or they count as errors.
+- Seen on the same takes, separate issue: post-processed text shows "I Said" / "I Don't".
+
 ## Next
 1. Owner records, in their own voice, with `uv run record.py --free` (in `bench/`), one take each:
    "zip" / "put it in a zip" / "zip the folder" / "send me the zip file"; and says what FreeVoice typed.
@@ -31,5 +41,5 @@ Owner, 2026-12-22: "i was using the word "zip" and it could not understand prope
 A short hotword can repeat itself on very short audio (seen with "zip" added as a hotword).
 
 ## Acceptance
-- [ ] Failure reproduced on the owner's audio
+- [x] Failure reproduced on the owner's audio (wording to be confirmed)
 - [ ] Root cause fixed or explained, with a table-driven test if code changes
