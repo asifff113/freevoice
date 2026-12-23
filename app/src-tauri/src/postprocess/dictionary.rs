@@ -21,6 +21,8 @@ struct Rule {
     key: String,
     to: String,
     max_words: usize,
+    /// The first word of a `from` with several words, lowercased.
+    opener: Option<String>,
 }
 
 /// Pre-indexed rule set for O(1) exact and prefix lookup per token.
@@ -56,6 +58,11 @@ fn compile_iter<'a>(dict: impl Iterator<Item = (&'a str, &'a str)>) -> Compiled 
             key: key.clone(),
             to: to_trimmed.to_string(),
             max_words: mw,
+            opener: from
+                .split_whitespace()
+                .nth(1)
+                .and(from.split_whitespace().next())
+                .map(str::to_lowercase),
         });
         exact.entry(key.clone()).or_insert(idx);
         for (byte_idx, ch) in key.char_indices() {
@@ -230,9 +237,17 @@ pub fn open_tail(text: &str, dict: &[(String, String)]) -> usize {
             joined.push_str(&t.core.to_lowercase());
         }
         let n = toks.len() - i;
-        // short words ("a", "as") start many terms; holding them back would only slow typing
+        // short words ("a", "as") start many terms; holding them back would only slow typing,
+        // unless the word is itself the first word of an entry ("g" of "g file")
+        let opens = || {
+            n == 1
+                && compiled
+                    .rules
+                    .iter()
+                    .any(|r| r.opener.as_deref() == Some(joined.as_str()))
+        };
         if ok
-            && joined.chars().count() >= 3
+            && (joined.chars().count() >= 3 || opens())
             && compiled.rules.iter().any(|r| {
                 r.key.len() > joined.len() && r.key.starts_with(&joined) && n < r.max_words
             })
@@ -381,6 +396,7 @@ mod tests {
             ("ChatGPT", "ChatGPT"),
             ("cloud code", "Claude Code"),
             ("Astra", "Astra"),
+            ("g file", "zip file"),
         ]);
         // (text, held tail)
         let cases: &[(&str, &str)] = &[
@@ -393,6 +409,10 @@ mod tests {
             ("use cloud code", ""),
             ("Chat ", "Chat "),
             ("I was as", ""),
+            ("I said g", " g"),
+            ("I said G", " G"),
+            ("I said g.", ""),
+            ("I said g file", ""),
             ("run `Chat", ""),
             ("", ""),
         ];

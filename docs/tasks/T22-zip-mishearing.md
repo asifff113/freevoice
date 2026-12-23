@@ -1,6 +1,6 @@
 # T22: the word "zip" is misheard
 
-Status: open, waiting for the owner's own recordings. No code change yet.
+Status: "g file" fixed in v0.1.6; other forms of "zip" still untested with the owner's voice.
 
 ## Report
 Owner, 2026-12-22: "i was using the word "zip" and it could not understand properly".
@@ -42,4 +42,12 @@ A short hotword can repeat itself on very short audio (seen with "zip" added as 
 
 ## Acceptance
 - [x] Failure reproduced on the owner's audio (wording to be confirmed)
-- [ ] Root cause fixed or explained, with a table-driven test if code changes
+- [x] Root cause fixed or explained, with a table-driven test if code changes
+
+## Done notes (v0.1.6, 2026-12-23)
+- Owner approved the fix. Always-on rules "g file" -> "zip file" and "g files" -> "zip files" (`postprocess/defaults.rs`).
+- Live typing holds a trailing "g" until the next word (`held_entries` in `dictation.rs`, `opener` in
+  `dictionary.rs`). The same hold now covers the other rules that start with one letter ("g p u", "v ram", "p npm").
+- Cause: the model hears the owner's "z" as "g" in that take; the rule covers only this phrase.
+- Tests: `zip_file_sound_alike`, extra `open_tail_table` rows. fmt, clippy, test (88/0/9), lint passed.
+  Bench WER not re-run (decoding is unchanged). Owner voice test pending.

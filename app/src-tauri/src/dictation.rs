@@ -689,7 +689,7 @@ impl Worker {
         let cut = if at_end {
             pending.len()
         } else {
-            crate::postprocess::dictionary::open_tail(pending, &ctx.dictionary)
+            crate::postprocess::dictionary::open_tail(pending, &held_entries(&ctx))
         };
         let text = crate::postprocess::run_pipeline(&pending[..cut], &ctx);
         let chunk = live_chunk(&text, s.typed > 0, at_end && settings.add_trailing_space);
@@ -776,6 +776,23 @@ pub fn decode_options(width: i32) -> DecodeOptions {
         o.max_active_paths = width;
     }
     o
+}
+
+/// Entries a live chunk must not split: the dictionary, plus the always-on sound-alike rules
+/// that open with a single letter ("g file"), which would otherwise be typed before the next word.
+fn held_entries(ctx: &PostCtx) -> Vec<(String, String)> {
+    let single_letter = ctx.context_rules.iter().filter(|r| {
+        r.require_nearby.is_empty()
+            && r.from
+                .split_whitespace()
+                .next()
+                .is_some_and(|w| w.chars().count() == 1)
+    });
+    ctx.dictionary
+        .iter()
+        .cloned()
+        .chain(single_letter.map(|r| (r.from.clone(), r.to.clone())))
+        .collect()
 }
 
 /// Post-processing settings for a live chunk: `typed_out` (what this sentence already typed) is
@@ -3629,6 +3646,26 @@ mod tests {
                 "pending {pending:?} after {typed:?}"
             );
         }
+    }
+
+    #[test]
+    fn zip_file_sound_alike() {
+        let ctx = crate::settings::Settings::default().post_ctx();
+        // (raw, pasted)
+        let cases = [
+            ("I said g file and left.", "I said zip file and left."),
+            ("Send the G files.", "Send the zip files."),
+            ("A big file.", "A big file"),
+            ("Open the config file.", "Open the config file."),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(paste_text(raw, ctx.clone(), false), want, "{raw}");
+        }
+        // Live typing holds "g" back until the next word is known.
+        let held = held_entries(&ctx);
+        let text = "I said g";
+        let at = crate::postprocess::dictionary::open_tail(text, &held);
+        assert_eq!(&text[at..], " g");
     }
 
     #[test]

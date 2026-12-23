@@ -249,6 +249,9 @@ pub fn rules() -> Vec<ContextRule> {
         rule("g p u", "GPU", &[]),
         rule("c p u", "CPU", &[]),
         rule("v ram", "VRAM", &[]),
+        // The owner's "zip" is heard as the letter "g" (T22).
+        rule("g file", "zip file", &[]),
+        rule("g files", "zip files", &[]),
         // Context-gated homophones.
         rule("pokemon", "Puku", &ai_context),
         rule("deep secret", "DeepSeek", &deepseek_context),
