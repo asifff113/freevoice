@@ -55,6 +55,8 @@ Windows normally uses Win+Space to switch keyboard layouts. While FreeVoice runs
 
 FreeVoice does not send your audio or text anywhere. It makes no network connections while you dictate. The only network use is the one-time model download you start yourself with `setup-models.ps1`. Any future cloud feature will be off by default and clearly labelled. Dictation text is never written to the log at normal log levels.
 
+Your last 500 dictations are kept in a History on this PC only (`%APPDATA%\FreeVoice\history.db`), so nothing you said gets lost. You can delete one, clear all, or turn it off in the History window or in Settings.
+
 ## Build from source
 
 You need Windows, [Rust](https://rustup.rs) (stable), [Node.js](https://nodejs.org) 20+, [pnpm](https://pnpm.io), and the [Tauri 2 prerequisites](https://tauri.app/start/prerequisites/) (Visual Studio C++ build tools and WebView2).

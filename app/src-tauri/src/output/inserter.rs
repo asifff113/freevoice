@@ -42,10 +42,38 @@ pub fn insert_now(text: &str, mode: InsertMode) -> anyhow::Result<()> {
     if text.is_empty() {
         return Ok(());
     }
+    anyhow::ensure!(
+        !super::target::foreground_blocks_typing(),
+        "the focused window runs as administrator"
+    );
     match mode {
         InsertMode::Type => winkeys::send_text(text),
         InsertMode::Paste => paste(text),
     }
+}
+
+/// Put text on the clipboard and leave it there. It is kept out of the clipboard Windows can sync
+/// to other devices.
+#[cfg(windows)]
+pub fn copy_text(text: &str) -> anyhow::Result<()> {
+    use arboard::{Clipboard, SetExtWindows};
+
+    Clipboard::new()
+        .and_then(|mut cb| cb.set().exclude_from_cloud().text(text.to_string()))
+        .map_err(|e| anyhow::anyhow!("cannot set clipboard: {e}"))
+}
+
+/// Press Ctrl+V in the focused window; the clipboard stays as it is.
+#[cfg(windows)]
+pub fn paste_clipboard() -> anyhow::Result<()> {
+    use crate::winkeys;
+
+    anyhow::ensure!(
+        !super::target::foreground_blocks_typing(),
+        "the focused window runs as administrator"
+    );
+    winkeys::wait_keys_released(MAX_KEY_WAIT);
+    winkeys::send_chord(&[winkeys::VK_CONTROL], winkeys::VK_V)
 }
 
 #[cfg(windows)]
@@ -70,6 +98,16 @@ fn paste(text: &str) -> anyhow::Result<()> {
         let _ = cb.clear();
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn copy_text(_text: &str) -> anyhow::Result<()> {
+    anyhow::bail!("the clipboard is only implemented on Windows")
+}
+
+#[cfg(not(windows))]
+pub fn paste_clipboard() -> anyhow::Result<()> {
+    anyhow::bail!("text insertion is only implemented on Windows")
 }
 
 #[cfg(not(windows))]

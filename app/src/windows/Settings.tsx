@@ -1,6 +1,6 @@
 // Minimal settings form to prove the settings round trip. The full Settings UI is T11.
 import { useEffect, useState } from "react";
-import { api, type DictEntry, type ModelInfo, type Settings as SettingsT } from "../api";
+import { api, events, type DictEntry, type ModelInfo, type Settings as SettingsT } from "../api";
 
 type Status = { kind: "idle" | "saved" | "error"; text?: string };
 
@@ -29,6 +29,13 @@ const formatReplacements = (dict: DictEntry[]) =>
     .map((d) => `${d.from} -> ${d.to}`)
     .join("\n");
 
+/** Add the lines of `saved` that `shown` doesn't have, so text being edited here is kept. */
+function addMissingLines(shown: string, saved: string): string {
+  const have = new Set(shown.split("\n").map((l) => l.trim()));
+  const missing = saved.split("\n").filter((l) => l.trim() && !have.has(l.trim()));
+  return missing.length ? [shown.trimEnd(), ...missing].filter(Boolean).join("\n") : shown;
+}
+
 export function Settings() {
   const [settings, setSettings] = useState<SettingsT | null>(null);
   const [models, setModels] = useState<ModelInfo[]>([]);
@@ -47,6 +54,24 @@ export function Settings() {
       })
       .catch((e) => setStatus({ kind: "error", text: String(e) }));
     api.listModels().then(setModels).catch(() => setModels([]));
+  }, []);
+
+  // The History window can add words and switch the history off. Take those over, so saving here
+  // later doesn't undo them.
+  useEffect(() => {
+    const sub = events.onSettingsChanged(() => {
+      api
+        .getSettings()
+        .then((s) => {
+          setSettings((cur) => cur && { ...cur, dictionary: s.dictionary, history_on: s.history_on });
+          setWordsText((t) => addMissingLines(t, s.vocabulary.join("\n")));
+          setReplText((t) => addMissingLines(t, formatReplacements(s.dictionary)));
+        })
+        .catch(() => undefined);
+    });
+    return () => {
+      sub.then((f) => f());
+    };
   }, []);
 
   if (!settings) {
@@ -218,6 +243,7 @@ export function Settings() {
         <h2>General</h2>
         {checkbox("keep_mic_warm", "Keep microphone ready (first word never cut off)")}
         {checkbox("start_with_windows", "Start with Windows")}
+        {checkbox("history_on", "Keep a history of dictations (the last 500, only on this PC)")}
       </section>
 
       <footer className="actions">

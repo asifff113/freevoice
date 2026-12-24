@@ -80,6 +80,8 @@ pub struct Settings {
     pub start_with_windows: bool,
     /// What to do with the period at the end of an utterance (T17).
     pub trailing_period: TrailingPeriodMode,
+    /// Keep past dictations in history.db on this PC (T12).
+    pub history_on: bool,
 }
 
 impl Default for Settings {
@@ -104,6 +106,7 @@ impl Default for Settings {
             llm: LlmConfig::default(),
             start_with_windows: false,
             trailing_period: TrailingPeriodMode::default(),
+            history_on: true,
         }
     }
 }
@@ -170,7 +173,7 @@ impl Settings {
         out
     }
 
-    /// Hotwords for the engine: "My words", every dictionary `to`, and (when `default_pack_on`
+    /// Hotwords for the engine: "My words", every dictionary `to` that is safe as one, and (when `default_pack_on`
     /// is true) the built-in Vibe-Coding & AI vocabulary and rule targets.
     pub fn hotwords(&self) -> Vec<String> {
         let mut out: Vec<String> = self.words().into_iter().map(String::from).collect();
@@ -181,7 +184,10 @@ impl Settings {
             }
         };
         for e in &self.dictionary {
-            push_unique(&e.to);
+            // A short or everyday target ("zip file") would be heard where it wasn't said (T22).
+            if crate::learn::hotword_safe(&e.to) {
+                push_unique(&e.to);
+            }
         }
         if self.default_pack_on {
             for &term in crate::postprocess::defaults::vocabulary() {

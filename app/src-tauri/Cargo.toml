@@ -1,6 +1,6 @@
 [package]
 name = "freevoice"
-version = "0.1.6"
+version = "0.1.7"
 description = "FreeVoice: offline voice-to-text for Windows"
 authors = ["FreeVoice"]
 license = "GPL-3.0-only"
@@ -29,8 +29,9 @@ sherpa-onnx = "2.0.4"
 cpal = "0.18.2"
 ringbuf = "0.6.0"
 arboard = "3.7.0"
+rusqlite = { version = "0.44", features = ["bundled"] }
 crossbeam-channel = "0.5.17"
-windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Registry"] }
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Registry"] }
 
 [dev-dependencies]
 tempfile = "3"

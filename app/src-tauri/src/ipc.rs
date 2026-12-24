@@ -3,24 +3,31 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::audio::{self, MicInfo, MicTest};
 use crate::controller::DictationState;
 use crate::engine::models::{self, ModelInfo};
-use crate::history::HistoryEntry;
+use crate::history::{History, HistoryEntry, MAX_ROWS};
+use crate::learn::{self, Accepted, Correction, Fix, FixKind};
 use crate::settings::Settings;
+
+/// How long `repaste` waits for the previous window to get the focus back.
+const FOCUS_WAIT: Duration = Duration::from_millis(600);
 
 pub struct AppState {
     pub data_dir: PathBuf,
     pub settings: Mutex<Settings>,
+    pub history: History,
 }
 
 impl AppState {
     pub fn new(data_dir: PathBuf, settings: Settings) -> Self {
         Self {
+            history: History::start(&data_dir),
             data_dir,
             settings: Mutex::new(settings),
         }
@@ -44,6 +51,10 @@ pub mod events {
     pub const TRANSCRIPT_READY: &str = "transcript_ready";
     pub const MODEL_DOWNLOAD_PROGRESS: &str = "model_download_progress";
     pub const ERROR: &str = "error";
+    /// Rows were added, changed or removed in the history (no payload).
+    pub const HISTORY_CHANGED: &str = "history_changed";
+    /// The settings were changed by another window than the one showing them (no payload).
+    pub const SETTINGS_CHANGED: &str = "settings_changed";
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,17 +100,23 @@ pub fn get_settings(state: State<'_, AppState>) -> Settings {
 
 #[tauri::command]
 pub fn save_settings(
-    app: tauri::AppHandle,
+    app: AppHandle,
     state: State<'_, AppState>,
     settings: Settings,
 ) -> Result<(), String> {
+    store_settings(&app, &state, settings)
+}
+
+/// Write the settings to disk and make them active; the next dictation uses them.
+fn store_settings(app: &AppHandle, state: &AppState, settings: Settings) -> Result<(), String> {
     settings.save(&state.data_dir).map_err(|e| e.to_string())?;
+    *state.settings.lock().unwrap_or_else(|p| p.into_inner()) = settings.clone();
     if let Some(c) = app.try_state::<crate::controller::Controller>() {
         c.apply_settings(&settings);
     }
     crate::sync_autostart(settings.start_with_windows);
-    *state.settings.lock().unwrap_or_else(|p| p.into_inner()) = settings;
     tracing::info!("settings saved");
+    emit(app, events::SETTINGS_CHANGED);
     Ok(())
 }
 
@@ -119,22 +136,135 @@ pub fn download_model(id: String) -> Result<(), String> {
     Err(not_yet("T06"))
 }
 
-#[tauri::command]
-pub fn get_history(limit: u32, offset: u32) -> Result<Vec<HistoryEntry>, String> {
-    let _ = (limit, offset);
-    Ok(Vec::new()) // history storage lands in T08
+// The history commands are `async` so waiting for the disk never freezes the windows.
+
+#[tauri::command(async)]
+pub fn get_history(
+    state: State<'_, AppState>,
+    limit: u32,
+    offset: u32,
+) -> Result<Vec<HistoryEntry>, String> {
+    text_err(state.history.with(|h| h.list(limit, offset)))
 }
 
-#[tauri::command]
-pub fn repaste(id: i64) -> Result<(), String> {
-    let _ = id;
-    Err(not_yet("T12"))
+/// Put a past dictation on the clipboard and paste it into the window that was in use before
+/// History. The text stays on the clipboard.
+#[tauri::command(async)]
+pub fn repaste(app: AppHandle, state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    use crate::output::{inserter, target};
+
+    let text = text_err(state.history.with(|h| h.get(id)))?.final_text;
+    text_err(inserter::copy_text(&text))?;
+    let window = app.get_webview_window(crate::windows::HISTORY);
+    if let Some(w) = &window {
+        let _ = w.minimize();
+    }
+    // Windows hands the focus back to the previous window; give that a moment.
+    let start = Instant::now();
+    while target::foreground_is_ours() && start.elapsed() < FOCUS_WAIT {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    if !target::foreground_is_ours() && inserter::paste_clipboard().is_ok() {
+        return Ok(());
+    }
+    if let Some(w) = &window {
+        let _ = w.unminimize();
+    }
+    Err("Copied. Click where you want the text and press Ctrl+V.".into())
 }
 
-#[tauri::command]
-pub fn learn_fix(id: i64, corrected_text: String) -> Result<(), String> {
-    let _ = (id, corrected_text);
-    Err(not_yet("T12"))
+#[tauri::command(async)]
+pub fn copy_history(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let text = text_err(state.history.with(|h| h.get(id)))?.final_text;
+    text_err(crate::output::inserter::copy_text(&text))
+}
+
+#[tauri::command(async)]
+pub fn delete_history(app: AppHandle, state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    text_err(state.history.with(|h| h.delete(id)))?;
+    emit(&app, events::HISTORY_CHANGED);
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn clear_history(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    text_err(state.history.clear())?;
+    tracing::info!("history cleared");
+    emit(&app, events::HISTORY_CHANGED);
+    Ok(())
+}
+
+/// What could be learned from this correction. Saves nothing.
+#[tauri::command(async)]
+pub fn preview_fix(
+    state: State<'_, AppState>,
+    id: i64,
+    corrected_text: String,
+) -> Result<Vec<Fix>, String> {
+    text_err(proposals(&state, id, &corrected_text))
+}
+
+/// Save the corrected text and remember the fixes the user accepted. They are worked out again
+/// here, so only what `preview_fix` proposes can get into the settings.
+#[tauri::command(async)]
+pub fn learn_fix(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+    corrected_text: String,
+    accepted: Vec<Accepted>,
+) -> Result<(), String> {
+    let text = corrected_text.trim();
+    if text.is_empty() {
+        return Err("The text is empty. Use Delete to remove a dictation.".into());
+    }
+    if !accepted.is_empty() {
+        let mut settings = state.settings();
+        let fixes = text_err(proposals(&state, id, text))?;
+        for a in &accepted {
+            let fix = fixes
+                .iter()
+                .find(|f| f.kind != FixKind::Blocked && f.heard == a.heard && f.meant == a.meant)
+                .ok_or("Something changed meanwhile. Please check the fixes again.")?;
+            learn::apply(&mut settings, fix);
+        }
+        store_settings(&app, &state, settings)?;
+        tracing::info!(count = accepted.len(), "fixes learned");
+    }
+    text_err(state.history.with(|h| h.set_final_text(id, text)))?;
+    emit(&app, events::HISTORY_CHANGED);
+    Ok(())
+}
+
+fn proposals(state: &AppState, id: i64, corrected: &str) -> anyhow::Result<Vec<Fix>> {
+    let rows = state.history.with(|h| h.list(MAX_ROWS, 0))?;
+    let entry = rows
+        .iter()
+        .find(|e| e.id == id)
+        .ok_or_else(|| anyhow::anyhow!("this dictation is no longer in History"))?;
+    let others: Vec<String> = rows
+        .iter()
+        .filter(|e| e.id != id)
+        .map(|e| e.final_text.clone())
+        .collect();
+    let correction = Correction {
+        raw: &entry.raw_text,
+        before: &entry.final_text,
+        after: corrected,
+    };
+    Ok(learn::propose(&correction, &state.settings(), &others))
+}
+
+fn text_err<T>(r: anyhow::Result<T>) -> Result<T, String> {
+    r.map_err(|e| format!("{e:#}"))
+}
+
+/// Tell the windows that something changed; they fetch it themselves.
+fn emit(app: &AppHandle, event: &str) {
+    if let Err(e) = app.emit(event, ()) {
+        tracing::warn!("cannot emit {event}: {e}");
+    }
 }
 
 /// Open (or focus) another app window from the UI, e.g. History from Settings.

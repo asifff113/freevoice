@@ -47,6 +47,8 @@ export interface Settings {
   start_with_windows: boolean;
   /** What to do with the period at the end of an utterance. */
   trailing_period: TrailingPeriodMode;
+  /** Keep past dictations in history.db on this PC. */
+  history_on: boolean;
 }
 
 export interface MicInfo {
@@ -64,6 +66,9 @@ export interface ModelInfo {
   installed: boolean;
 }
 
+/** How a dictation ended. */
+export type Outcome = "recording" | "inserted" | "cancelled" | "clipboard" | "interrupted";
+
 export interface HistoryEntry {
   id: number;
   created_at: number;
@@ -74,6 +79,20 @@ export interface HistoryEntry {
   ms_transcribe: number;
   ms_total: number;
   target_app: string;
+  outcome: Outcome;
+}
+
+/** A proposed "heard → meant" pair (see app/src-tauri/src/learn.rs). */
+export interface Fix {
+  heard: string;
+  meant: string;
+  /** replace = replacement rule, word = "My words" term, blocked = can't be learned (see note) */
+  kind: "replace" | "word" | "blocked";
+  add_word: string | null;
+  recommended: boolean;
+  note: string;
+  /** How many other dictations contain `heard`. */
+  seen_in: number;
 }
 
 export interface MicTest {
@@ -93,7 +112,12 @@ export const api = {
   downloadModel: (id: string) => invoke<void>("download_model", { id }),
   getHistory: (limit: number, offset: number) => invoke<HistoryEntry[]>("get_history", { limit, offset }),
   repaste: (id: number) => invoke<void>("repaste", { id }),
-  learnFix: (id: number, correctedText: string) => invoke<void>("learn_fix", { id, correctedText }),
+  previewFix: (id: number, correctedText: string) => invoke<Fix[]>("preview_fix", { id, correctedText }),
+  learnFix: (id: number, correctedText: string, accepted: Pick<Fix, "heard" | "meant">[]) =>
+    invoke<void>("learn_fix", { id, correctedText, accepted }),
+  copyHistory: (id: number) => invoke<void>("copy_history", { id }),
+  deleteHistory: (id: number) => invoke<void>("delete_history", { id }),
+  clearHistory: () => invoke<void>("clear_history"),
   testMic: () => invoke<MicTest>("test_mic"),
   showWindow: (label: "settings" | "history") => invoke<void>("show_window", { label }),
 };
@@ -109,6 +133,8 @@ export const events = {
     listen<{ id: number; text: string; ms_total: number }>("transcript_ready", (e) => cb(e.payload)),
   onModelDownloadProgress: (cb: (p: { id: string; bytes: number; total: number }) => void): Promise<UnlistenFn> =>
     listen<{ id: string; bytes: number; total: number }>("model_download_progress", (e) => cb(e.payload)),
+  onHistoryChanged: (cb: () => void): Promise<UnlistenFn> => listen("history_changed", () => cb()),
+  onSettingsChanged: (cb: () => void): Promise<UnlistenFn> => listen("settings_changed", () => cb()),
   onError: (cb: (p: { message: string }) => void): Promise<UnlistenFn> =>
     listen<{ message: string }>("error", (e) => cb(e.payload)),
 };

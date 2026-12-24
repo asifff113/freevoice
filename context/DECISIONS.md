@@ -2,6 +2,18 @@
 
 Newest first. Don't delete entries. If one changes, add a new entry and mark the old one "Replaced by YYYY-MM-DD".
 
+## 2026-12-24: Learned fixes are confirmed, narrow, and rarely hotwords (T12)
+
+- **Why:** a rule runs on every later dictation. Everyday words ("get", "cloud") are only replaced together with a neighbouring word ("get commit" -> "git commit"), the user confirms each fix, and short or everyday targets are never hotwords ("zip" as a hotword gave "zip zip zip zip", T22).
+- **Rejected:** saving fixes directly from the diff (the original T12 text), and replacing everyday words everywhere.
+- **Revisit if:** the owner finds they must correct the same word in many different phrases.
+
+## 2026-12-24: History is written by its own thread, while speaking (T12)
+
+- **Why:** Live mode types before a dictation ends, so saving only at the end would lose cancelled or crashed ones. A writer thread keeps disk waits off the dictation worker; before inserting it waits at most 50 ms (measured 0.14 ms median).
+- **Rejected:** writing from the worker (a slow disk would delay typing), and an unbounded wait.
+- **Revisit if:** the log shows "history not confirmed" warnings in real use.
+
 ## 2026-12-22: 400 ms release-to-text budget needs a faster decode path (T21 conclusion)
 
 - **Result:** T21 brought Live r2t from 665 → 457 ms and Paste from 721 → 518 ms (110 clips), but the 400 ms target is not met. At ~100 ms/s decode speed with a 250 ms post-roll, the floor is ~430 ms.

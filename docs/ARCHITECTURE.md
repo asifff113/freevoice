@@ -107,8 +107,8 @@ freevoice/
 - **engine**: The `SttEngine` trait (below). `SherpaEngine` loads Parakeet or Whisper ONNX files. Models are
   loaded lazily on first use, kept warm, and unloaded after N minutes idle (setting) to keep RAM low.
   Hotwords from the dictionary are passed to the engine where the model supports them (transducer models do).
-  Hotwords = the user's "My words" (`Settings.vocabulary`, e.g. "ChatGPT", "Astra") + every dictionary `to`
-  (`Settings::hotwords()`), passed per decode in `EngineCtx::hotwords` (per-stream in sherpa-onnx, no reload
+  Hotwords = the user's "My words" (`Settings.vocabulary`, e.g. "ChatGPT", "Astra") + every dictionary `to` that is
+  safe as one (`learn::hotword_safe`) (`Settings::hotwords()`), passed per decode in `EngineCtx::hotwords` (per-stream in sherpa-onnx, no reload
   when the list changes). They need `modified_beam_search`, so the model loads with beam width 2 when the
   user has any hotwords and with `greedy_search` (fastest) when not (`DecodeOptions::for_hotwords`);
   paste-on-stop with hotwords uses beam width 4 (`dictation::beam_width`), since it decodes once per pause.
@@ -137,9 +137,15 @@ freevoice/
   restores the old clipboard. Fallback mode types characters with `SendInput` (KEYEVENTF_UNICODE) for apps
   that block pasting. On insertion failure (e.g. elevated admin window), leaves text on clipboard so nothing is lost.
   Optional "add trailing space".
-- **history**: SQLite (`rusqlite` bundled) storing the last 500 transcripts (raw text, final text, engine, timings,
-  foreground app `.exe` name). **Written before `insert_text`** so a lost-focus dictation is never lost. Fixing a
-  transcript in History ("learn this fix") diffs words and adds split/case fixes to `vocabulary` or sound-alikes to `dictionary`.
+- **history** (`history.rs`, T12): SQLite (`rusqlite` bundled) storing the last 500 dictations (raw text, final text, engine,
+  timings, foreground app `.exe` name, outcome). A writer thread does the disk work: while you speak the words so far
+  are queued about once a second, and **before `insert_text`** the worker waits (at most 50 ms) for the row to be stored.
+  Cancelled and broken-off dictations are kept too. `Settings.history_on` (default true) turns it off. Deleted text is
+  overwritten in the file (`secure_delete`, truncated WAL).
+- **learn** (`learn.rs`, T12): diffs a corrected transcript, maps the change back to the raw words and proposes
+  "heard → meant" fixes; only the ones the user confirms are saved: split/case fixes to `vocabulary`, sound-alikes to
+  `dictionary`. Everyday words are only replaced together with a neighbouring word, and dictionary targets that are
+  short or everyday words are not passed to the engine as hotwords (`learn::hotword_safe`).
 - **UI** (React): a small always-on-top **overlay pill** near the bottom of the screen (a live voice wave
   while recording, a shimmer while finishing, short text only for errors; no transcript text), a **Settings** window (hotkey, mic, model, dictionary, cleanup, startup), and a
   **History** window (copy, re-paste, edit and "learn this fix" → adds a dictionary entry).
@@ -194,14 +200,16 @@ pub enum DictationState { Idle, Recording, Finishing, Error(String) }
 
 ### Tauri commands (UI → Rust)
 `get_settings`, `save_settings(settings)`, `list_mics`, `list_models`, `download_model(id)`,
-`get_history(limit, offset)`, `repaste(id)`, `learn_fix(id, corrected_text)`, `test_mic()`,
+`get_history(limit, offset)`, `repaste(id)`, `preview_fix(id, corrected_text)` (returns the proposed fixes, saves nothing),
+`learn_fix(id, corrected_text, accepted)` (`accepted` = the `{ heard, meant }` pairs the user confirmed),
+`copy_history(id)`, `delete_history(id)`, `clear_history()` (the last four and `accepted` added in T12), `test_mic()`,
 `show_window(label)` (label = `settings` | `history`; added in T03 so the windows can open each other)
 
 ### Tauri events (Rust → UI)
 `state_changed { state }`, `mic_level { rms }`, `transcript_partial { final_text, partial_text }` (while
 recording: `final_text` = committed words not typed into the window yet, `partial_text` = words of the segment
 being spoken not committed yet; the overlay no longer shows them), `transcript_ready { id, text, ms_total }`,
-`model_download_progress { id, bytes, total }`, `error { message }`
+`model_download_progress { id, bytes, total }`, `error { message }`, `history_changed` and `settings_changed` (no payload; T12)
 
 ## 6. Performance and size targets
 
@@ -234,4 +242,5 @@ being spoken not committed yet; the overlay no longer shows them), `transcript_r
 ## 8. Security and privacy
 - Offline by default; network only for model download (from Hugging Face, checksum-verified) and opt-in cloud.
 - API keys in Windows Credential Manager. Transcript text is never logged above DEBUG.
+- Dictation history stays in `%APPDATA%\FreeVoice\history.db`; it can be turned off, and entries deleted one by one or all.
 - Code-sign the installer later (unsigned installers trigger SmartScreen warnings).

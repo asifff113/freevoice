@@ -28,8 +28,11 @@ use crate::controller::DictationState;
 use crate::engine::models;
 use crate::engine::sherpa::{DecodeOptions, SherpaEngine};
 use crate::engine::{AudioClip, EngineCtx, SttEngine, Word};
+use crate::history::{Outcome, Record};
 use crate::hotkey::ll_hook::USER_KEY_SEQ;
 use crate::ipc::{events, AppState, ErrorEvent, MicLevel, StateChanged, TranscriptReady};
+use crate::output::inserter::{self, InsertMode};
+use crate::output::target;
 use crate::postprocess::PostCtx;
 use crate::settings::DeliveryMode;
 use crate::vad::silero::Segmenter;
@@ -123,6 +126,13 @@ const STOP_CONTEXT_MS: u32 = 1000;
 /// stop (14 s took 1.5 s). Once the open window is this long it gets partial decodes too (typed
 /// nothing), which commit words and move the window, so the decode on stop stays short.
 const PASTE_WINDOW_MS: u32 = 6000;
+/// While speaking, new words go to the history at most this often.
+const SAVE_EVERY: Duration = Duration::from_secs(1);
+/// The longest the insertion waits for the history to confirm that the text is stored (normally
+/// well under a millisecond). The text is queued for the history either way.
+const SAVE_WAIT: Duration = Duration::from_millis(50);
+/// The same after the insertion, where nobody waits for it.
+const SAVE_WAIT_AFTER: Duration = Duration::from_millis(500);
 const MAX_RECORDING: Duration = Duration::from_secs(10 * 60);
 /// Keep the mic open this long after a dictation so the next one starts instantly.
 const MIC_WARM_FOR: Duration = Duration::from_secs(60);
@@ -155,6 +165,17 @@ struct Session {
     last_key_seq: u64,
     /// Last seen foreground window handle (T17): a change means the user moved to another field.
     last_hwnd: usize,
+    /// Unix time in milliseconds; also this dictation's key in the history.
+    created_at: i64,
+    /// Everything typed into the user's window in this dictation.
+    out: String,
+    /// Program of the window the text goes into.
+    target_app: String,
+    /// The window refused text while speaking: the rest waits until the end.
+    blocked: bool,
+    /// Bytes of `live.text` already handed to the history, and when.
+    saved: usize,
+    saved_at: Instant,
 }
 
 struct Worker {
@@ -280,7 +301,11 @@ impl Worker {
 
     fn fail(&mut self, msg: String) {
         tracing::error!("dictation failed: {msg}");
-        self.session = None;
+        let msg = match self.keep_words(Outcome::Interrupted) {
+            Some(place) => format!("{msg}. {place}"),
+            None => msg,
+        };
+        crate::overlay::show(&self.app);
         self.set_state(DictationState::Error(msg.clone()));
         self.emit(events::ERROR, ErrorEvent { message: msg });
         let _ = self.notes.send(WorkerNote::Ended);
@@ -329,6 +354,12 @@ impl Worker {
             peak_db: -100.0,
             last_key_seq: USER_KEY_SEQ.load(Ordering::Relaxed),
             last_hwnd: foreground_hwnd(),
+            created_at: unix_ms(),
+            out: String::new(),
+            target_app: target::foreground_app(),
+            blocked: false,
+            saved: 0,
+            saved_at: Instant::now(),
         });
         // Loading can take a second the first time; audio keeps buffering in the mic ring meanwhile.
         if let Err(e) = self.ensure_engine() {
@@ -413,17 +444,24 @@ impl Worker {
             && self
                 .session
                 .as_ref()
-                .is_some_and(|s| s.typed < s.live.text.len())
+                .is_some_and(|s| !s.blocked && s.typed < s.live.text.len())
         {
-            match self.type_pending(false) {
+            match self.type_pending() {
                 Ok(true) => changed = true,
                 Ok(false) => {}
-                Err(e) => return self.fail(format!("Could not type into the window: {e:#}")),
+                Err(e) => {
+                    // Keep listening: at the end the rest goes in, or onto the clipboard.
+                    tracing::warn!("cannot type into the window, holding the text: {e:#}");
+                    if let Some(s) = self.session.as_mut() {
+                        s.blocked = true;
+                    }
+                }
             }
         }
         if changed {
             self.emit_partial();
         }
+        self.save_progress();
         if self
             .session
             .as_ref()
@@ -498,12 +536,9 @@ impl Worker {
         }
         let wait_ms = released.elapsed().as_millis() as u32;
         if !insert {
-            self.session = None;
-            if let Some(v) = &self.vad {
-                v.reset();
-            }
             self.end_session_ui();
             tracing::info!("recording cancelled");
+            self.keep_words(Outcome::Cancelled);
             return;
         }
         self.set_state(DictationState::Finishing);
@@ -519,10 +554,7 @@ impl Worker {
             vad.accept(&self.buf);
             vad.flush();
         }
-        if let Some(s) = self.session.as_mut() {
-            s.live.settle_for_stop(STOP_SETTLE_MS, STOP_CONTEXT_MS);
-        }
-        self.decode_finished_segments();
+        self.decode_rest();
         let (engine, hotwords, rate) = (&self.engine, &self.hotwords, &self.ms_per_s);
         if let Some(s) = self.session.as_mut() {
             // Speech the VAD never confirmed (very short words): decode what's left if it wasn't
@@ -543,47 +575,165 @@ impl Worker {
         }
         crate::overlay::hide(&self.app);
         let decode_ms = released.elapsed().as_millis() as u32;
-        let paste = self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.mode == DeliveryMode::PasteOnStop);
-        let typed = if paste {
-            self.paste_all()
-        } else {
-            self.type_pending(true).map(|_| None)
+        // The user typed, pressed Enter or moved to another window: see `type_pending`.
+        self.reset_sentence_if_user_moved();
+        let (chunk, mode) = self.last_chunk();
+        let Some(mut s) = self.session.take() else {
+            return;
         };
-        let Some(s) = self.session.take() else { return };
         if let Some(v) = &self.vad {
             v.reset();
         }
-        let pasted = match typed {
-            Ok(p) => p,
-            Err(e) => {
-                self.end_session_ui();
-                return self.fail(format!("Could not type into the window: {e:#}"));
+        // Stored before it is inserted, so a crash or a lost window can't lose it (T12).
+        let mut save_ms = 0;
+        if !chunk.is_empty() {
+            s.target_app = target::foreground_app();
+            if let Some(r) = self.record(&s, &chunk, Outcome::Recording) {
+                let t = Instant::now();
+                let state = self.app.state::<AppState>();
+                state.history.save_and_wait(r, SAVE_WAIT);
+                save_ms = t.elapsed().as_millis() as u32;
             }
-        };
-        let text = pasted.unwrap_or(s.live.text);
+        }
+        let inserted = inserter::insert_text(&chunk, mode);
+        tracing::debug!(text = %chunk, ok = inserted.is_ok(), "inserted");
         let total_ms = released.elapsed().as_millis() as u32;
         tracing::info!(
             mode = ?s.mode,
             audio_s = s.audio.len() as f32 / TARGET_RATE as f32,
-            chars = text.len(),
+            chars = s.out.len() + chunk.len(),
             wait_ms,
             decode_ms,
+            save_ms,
             total_ms,
             post_roll_ms = decode_ms.saturating_sub(wait_ms).min(POST_ROLL.as_millis() as u32),
             "dictation done"
         );
+        // Only a trailing space missing is nothing to bother the user with.
+        let mut blocked = false;
+        let mut copied = false;
+        if let Err(e) = inserted {
+            tracing::warn!("text not inserted: {e:#}");
+            blocked = !chunk.trim().is_empty();
+            copied = blocked && inserter::copy_text(chunk.trim()).is_ok();
+        }
+        let outcome = if blocked {
+            Outcome::Clipboard
+        } else {
+            Outcome::Inserted
+        };
+        let id = self
+            .record(&s, &chunk, outcome)
+            .and_then(|r| {
+                let r = Record {
+                    ms_transcribe: decode_ms,
+                    ms_total: total_ms,
+                    ..r
+                };
+                let state = self.app.state::<AppState>();
+                state.history.save_and_wait(r, SAVE_WAIT_AFTER)
+            })
+            .unwrap_or(0);
         self.emit(
             events::TRANSCRIPT_READY,
             TranscriptReady {
-                id: 0,
-                text,
+                id,
+                text: format!("{}{chunk}", s.out).trim().to_string(),
                 ms_total: total_ms,
             },
         );
+        self.emit(events::HISTORY_CHANGED, ());
         self.end_session_ui();
+        if blocked {
+            let partly = !s.out.trim().is_empty();
+            self.fail(blocked_message(copied, partly, id > 0).into());
+        }
+    }
+
+    /// Decode the speech that is left after the recording ended.
+    fn decode_rest(&mut self) {
+        if let Some(s) = self.session.as_mut() {
+            s.live.settle_for_stop(STOP_SETTLE_MS, STOP_CONTEXT_MS);
+        }
+        self.decode_finished_segments();
+    }
+
+    /// The history row for this dictation when `chunk` comes after what is already typed. None
+    /// when there is nothing to store or the history is off.
+    fn record(&self, s: &Session, chunk: &str, outcome: Outcome) -> Option<Record> {
+        if !self.settings().history_on {
+            return None;
+        }
+        let text = format!("{}{chunk}", s.out);
+        let final_text = match text.trim() {
+            // Clean-up left nothing ("um"): keep a row that already exists as it was heard.
+            "" if s.saved > 0 => s.live.text.trim(),
+            "" => return None,
+            t => t,
+        };
+        Some(Record {
+            key: s.created_at as u64,
+            created_at: s.created_at,
+            raw_text: s.live.text.trim().to_string(),
+            final_text: final_text.to_string(),
+            engine: self.engine_key.0.clone(),
+            audio_ms: (s.audio.len() / SAMPLES_PER_MS) as u32,
+            target_app: s.target_app.clone(),
+            outcome,
+            ..Record::default()
+        })
+    }
+
+    /// Hand new words to the history while the user is still speaking. Only queues them.
+    fn save_progress(&mut self) {
+        let due = self
+            .session
+            .as_ref()
+            .filter(|s| s.live.text.len() > s.saved && s.saved_at.elapsed() >= SAVE_EVERY);
+        let Some(s) = due else { return };
+        // Not cleaned up yet, that happens when the words are typed.
+        let Some(r) = self.record(s, &s.live.text[s.typed..], Outcome::Recording) else {
+            return;
+        };
+        self.app.state::<AppState>().history.save(r);
+        if let Some(s) = self.session.as_mut() {
+            s.saved = s.live.text.len();
+            s.saved_at = Instant::now();
+        }
+    }
+
+    /// The recording ended without inserting its text (cancelled, microphone unplugged): decode
+    /// what is left and keep the words in the history. When something broke and the history is
+    /// off, words that were not typed go to the clipboard. Returns where the words are, for the
+    /// error message.
+    fn keep_words(&mut self, outcome: Outcome) -> Option<&'static str> {
+        self.session.as_ref()?;
+        let history_on = self.settings().history_on;
+        if history_on || outcome != Outcome::Cancelled {
+            if let Some(v) = &self.vad {
+                v.flush();
+            }
+            self.decode_rest();
+            if let Some(s) = self.session.as_mut() {
+                s.live.end();
+            }
+        }
+        let (chunk, _) = self.last_chunk();
+        let s = self.session.take()?;
+        if let Some(v) = &self.vad {
+            v.reset();
+        }
+        if let Some(r) = self.record(&s, &chunk, outcome) {
+            let state = self.app.state::<AppState>();
+            let stored = state.history.save_and_wait(r, SAVE_WAIT_AFTER);
+            self.emit(events::HISTORY_CHANGED, ());
+            if stored.is_some() {
+                return Some("Your words are in History");
+            }
+        }
+        let rest = chunk.trim();
+        (outcome != Outcome::Cancelled && !rest.is_empty() && inserter::copy_text(rest).is_ok())
+            .then_some("Your words are on the clipboard: press Ctrl+V")
     }
 
     /// The post-roll after a manual stop (T21): audio keeps coming until `released + post_dur`,
@@ -631,8 +781,6 @@ impl Worker {
         }
     }
 
-    /// Type committed words that aren't in the window yet. Returns Ok(true) if something was typed.
-    /// `at_end`: the recording is over, so wait for the hotkey to be let go and add the trailing space.
     /// Drops the held-back punctuation when the user typed something or moved to another window
     /// since the last typed chunk, so the next sentence never starts with a "." (T17).
     fn reset_sentence_if_user_moved(&mut self) {
@@ -651,27 +799,34 @@ impl Worker {
         }
     }
 
-    /// Paste-on-stop: post-process the whole transcript once and insert it in one go. Returns the
-    /// inserted text (None when there was nothing to insert).
-    fn paste_all(&mut self) -> anyhow::Result<Option<String>> {
+    /// The text that is still missing in the user's window when the recording ends, and how to
+    /// insert it. Paste-on-stop: the whole transcript, post-processed once.
+    fn last_chunk(&self) -> (String, InsertMode) {
         let settings = self.settings();
         let Some(s) = self.session.as_ref() else {
-            return Ok(None);
+            return (String::new(), settings.insert_mode);
         };
-        let out = paste_text(
-            &s.live.text,
-            settings.post_ctx(),
-            settings.add_trailing_space,
-        );
-        if out.is_empty() {
-            return Ok(None);
+        if s.mode == DeliveryMode::PasteOnStop {
+            let ctx = settings.post_ctx();
+            let text = paste_text(&s.live.text, ctx, settings.add_trailing_space);
+            return (text, settings.insert_mode);
         }
-        crate::output::inserter::insert_text(&out, settings.insert_mode)?;
-        tracing::debug!(text = %out, "pasted");
-        Ok(Some(out))
+        let ctx = chunk_ctx(settings.post_ctx(), &s.typed_out, true);
+        let text = crate::postprocess::run_pipeline(&s.live.text[s.typed..], &ctx);
+        let chunk = live_chunk(&text, s.typed > 0, settings.add_trailing_space);
+        // Once words went in as key events, the rest goes the same way: a Ctrl+V paste after
+        // typed keys was seen landing at the start of the line in Notepad.
+        let mode = if s.typed > 0 {
+            InsertMode::Type
+        } else {
+            settings.insert_mode
+        };
+        (chunk, mode)
     }
 
-    fn type_pending(&mut self, at_end: bool) -> anyhow::Result<bool> {
+    /// Live, while speaking: type committed words that aren't in the window yet. Returns Ok(true)
+    /// if something was typed. What is left when the recording ends is `last_chunk`.
+    fn type_pending(&mut self) -> anyhow::Result<bool> {
         let settings = self.settings();
         // The user typed, pressed Enter or moved to another window: the next words start a new
         // sentence, so a held-back "." must not land in front of them (T17).
@@ -684,39 +839,22 @@ impl Worker {
         // longer dictionary entry (" Chat" when "GPT" may come next) wait for the next words.
         // Only the end of the utterance decides about the trailing period (T17); the text typed
         // before is the context for casing and context rules (T09-v2).
-        let ctx = chunk_ctx(settings.post_ctx(), &s.typed_out, at_end);
+        let ctx = chunk_ctx(settings.post_ctx(), &s.typed_out, false);
         let pending = &s.live.text[s.typed..];
-        let cut = if at_end {
-            pending.len()
-        } else {
-            crate::postprocess::dictionary::open_tail(pending, &held_entries(&ctx))
-        };
+        let cut = crate::postprocess::dictionary::open_tail(pending, &held_entries(&ctx));
         let text = crate::postprocess::run_pipeline(&pending[..cut], &ctx);
-        let chunk = live_chunk(&text, s.typed > 0, at_end && settings.add_trailing_space);
-        if chunk.is_empty() {
+        let chunk = live_chunk(&text, s.typed > 0, false);
+        if chunk.is_empty() || crate::winkeys::keys_held() {
             return Ok(false);
         }
-        if at_end {
-            // Once words went in as key events, the rest goes the same way: a Ctrl+V paste after
-            // typed keys was seen landing at the start of the line in Notepad.
-            let mode = if s.typed > 0 {
-                crate::output::inserter::InsertMode::Type
-            } else {
-                settings.insert_mode
-            };
-            crate::output::inserter::insert_text(&chunk, mode)?;
-        } else {
-            if crate::winkeys::keys_held() {
-                return Ok(false);
-            }
-            // Live chunks are a few words every few hundred ms: type them as key events. Paste
-            // would swap the clipboard each time and wait 250 ms for the app to read it.
-            crate::output::inserter::insert_now(&chunk, crate::output::inserter::InsertMode::Type)?;
-        }
+        // Live chunks are a few words every few hundred ms: type them as key events. Paste
+        // would swap the clipboard each time and wait 250 ms for the app to read it.
+        inserter::insert_now(&chunk, InsertMode::Type)?;
         tracing::debug!(text = %chunk, "typed");
         if let Some(s) = self.session.as_mut() {
             s.typed += cut;
             s.typed_out.push_str(&chunk);
+            s.out.push_str(&chunk);
         }
         Ok(true)
     }
@@ -743,6 +881,27 @@ impl Worker {
                 e.unload();
             }
         }
+    }
+}
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// What to tell the user when the window did not take the text. `partly`: some of it was typed
+/// before, so only the rest is on the clipboard.
+fn blocked_message(copied: bool, partly: bool, in_history: bool) -> &'static str {
+    match (copied, partly, in_history) {
+        (true, false, _) => {
+            "Text copied to clipboard — press Ctrl+V (target window blocked typing)"
+        }
+        (true, true, _) => {
+            "The rest is on the clipboard — press Ctrl+V (target window blocked typing)"
+        }
+        (false, _, true) => "The window blocked typing. Your words are in History",
+        (false, _, false) => "The window blocked typing, and the clipboard is not available",
     }
 }
 
@@ -3724,6 +3883,19 @@ mod tests {
             paste_text(&live.text, ctx, true),
             "I asked ChatGPT about it. "
         );
+    }
+
+    #[test]
+    fn blocked_message_says_where_the_words_are() {
+        for (copied, partly, in_history, want) in [
+            (true, false, true, "Text copied to clipboard"),
+            (true, true, true, "The rest is on the clipboard"),
+            (false, false, true, "in History"),
+            (false, true, false, "clipboard is not available"),
+        ] {
+            let msg = blocked_message(copied, partly, in_history);
+            assert!(msg.contains(want), "{msg}");
+        }
     }
 
     #[test]

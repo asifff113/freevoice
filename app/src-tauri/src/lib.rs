@@ -9,6 +9,7 @@ pub mod engine;
 pub mod history;
 pub mod hotkey;
 pub mod ipc;
+pub mod learn;
 pub mod logging;
 pub mod output;
 pub mod overlay;
@@ -52,7 +53,11 @@ pub fn run() {
             ipc::download_model,
             ipc::get_history,
             ipc::repaste,
+            ipc::preview_fix,
             ipc::learn_fix,
+            ipc::copy_history,
+            ipc::delete_history,
+            ipc::clear_history,
             ipc::test_mic,
             ipc::show_window,
         ])
