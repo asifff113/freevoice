@@ -12,7 +12,7 @@ Pick the next ticket: **T17** (`docs/tasks/T17-fullstop-punctuation-control.md`,
 
 ## Done and checked
 
-- **v0.1.6 / T22**: "g file" -> "zip file" sound-alike (the owner's "zip"), live typing holds a one-letter opener. Checked: fmt, clippy, test (88/0/9), lint. **User voice-test pending.**
+- **v0.1.6 / T22**: "g file" -> "zip file" sound-alike (the owner's "zip"), live typing holds a one-letter opener. Checked: fmt, clippy, test (88/0/9), lint. Owner confirmed "zip file" by voice on 2026-12-24.
 - **v0.1.5 / T21 release latency** (`docs/tasks/T21-release-latency.md` Done notes): settle + trim + head decode + adaptive post-roll. Live r2t 665 → 457 ms median (110 clips), Paste 721 → 518 ms. POST_ROLL stays at 250 ms (trailing-audio experiment: 61/110 clips lose words at 200 ms). Adaptive path uses 80 ms when VAD reports silence ≥ 200 ms before release. WER unchanged: Live 10.06%, Paste 7.68% (110-clip `live_vs_whole`). Lag improved: 0.60 s (was 0.81 s). v0.1.5 corrects v0.1.4 (which shipped POST_ROLL=200 ms and claimed 400 ms met). **400 ms not met** — needs faster decode (T14 GPU, 6 threads, or diagnosing 2× slowdown). Checked: fmt, clippy, test (87/0/9), lint, real_audio. **User voice-test pending.**
 - **v0.1.3 / T09-v2 delivery modes**: `DeliveryMode` setting (**Live default**; PasteOnStop opt-in), `prev_text` for live chunks. Owner voice-tested on 2026-12-20.
 - v0.1.6, v0.1.5, v0.1.4, v0.1.3, v0.1.2, v0.1.1, v0.1.0 published on GitHub Releases.

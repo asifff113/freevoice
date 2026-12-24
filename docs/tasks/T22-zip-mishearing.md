@@ -50,4 +50,4 @@ A short hotword can repeat itself on very short audio (seen with "zip" added as 
   `dictionary.rs`). The same hold now covers the other rules that start with one letter ("g p u", "v ram", "p npm").
 - Cause: the model hears the owner's "z" as "g" in that take; the rule covers only this phrase.
 - Tests: `zip_file_sound_alike`, extra `open_tail_table` rows. fmt, clippy, test (88/0/9), lint passed.
-  Bench WER not re-run (decoding is unchanged). Owner voice test pending.
+  Bench WER not re-run (decoding is unchanged). Owner confirmed "zip file" by voice on 2026-12-24.
